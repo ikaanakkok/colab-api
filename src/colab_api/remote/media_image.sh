@@ -13,6 +13,7 @@ if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, accelerate, 
   rm -rf "${MEDIA_VENV}"
   uv venv -q --system-site-packages "${MEDIA_VENV}"
   uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf fastapi uvicorn
+  vm_unshadow_torch "${MEDIA_VENV}"
 fi
 
 export HF_HOME="/content/hf-cache"
@@ -29,7 +30,7 @@ from pydantic import BaseModel
 MODEL_REPO = os.environ["MODEL_REPO"]
 OFFLOAD = os.environ.get("USE_CPU_OFFLOAD", "0") == "1"
 
-pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16)
 if OFFLOAD:
     pipe.enable_model_cpu_offload()
 else:
@@ -43,7 +44,7 @@ class ImageReq(BaseModel):
     prompt: str
     negative_prompt: str | None = None
     size: str = "1024x1024"
-    steps: int = 28
+    steps: int = 0
     guidance_scale: float = 4.0
     seed: int = -1
     n: int = 1
@@ -63,7 +64,8 @@ def generate(req: ImageReq):
     except Exception:
         w, h = 1024, 1024
     gen = torch.Generator(device="cuda").manual_seed(req.seed) if req.seed >= 0 else None
-    kwargs = {"prompt": req.prompt, "width": w, "height": h, "num_inference_steps": req.steps, "num_images_per_prompt": max(1, min(req.n, 4))}
+    steps = req.steps if req.steps > 0 else 28
+    kwargs = {"prompt": req.prompt, "width": w, "height": h, "num_inference_steps": steps, "num_images_per_prompt": max(1, min(req.n, 4))}
     if req.negative_prompt:
         kwargs["negative_prompt"] = req.negative_prompt
     if gen is not None:

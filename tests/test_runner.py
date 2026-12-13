@@ -524,3 +524,41 @@ def test_start_server_503_user_cancels(tmp_path, monkeypatch):
     assert rc == 1
     assert len(calls) == 1
     assert not any(c[1] == "ssh" for c in cmds)
+
+
+def test_build_remote_payload_comfyui():
+    from colab_api.config import AppConfig
+    from colab_api.runner import _build_remote_payload, resolve_effective_backend
+
+    plan = ModelPlan(
+        category="image",
+        engine="comfyui",
+        repo="Comfy-Org/MiniMax-H3-Image",
+        rev="main",
+        name="MiniMax-H3-Image",
+        slug="Comfy-Org__MiniMax-H3-Image",
+        model_type="image-comfyui",
+        arch="minimax_h3",
+        first_file="diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+        llm_repo="Comfy-Org/MiniMax-H3-Image",
+        llm_rev="main",
+        llm_file="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        vae_repo="Comfy-Org/MiniMax-H3-Image",
+        vae_rev="main",
+        vae_file="vae/minimax_h3_image_vae_fp16.safetensors",
+        gpu="A100",
+        high_mem=True,
+        vram_gib=78.0,
+        ram_gib=167.0,
+        use_cpu_offload=False,
+        meta={"comfy_arch": "minimax_h3"},
+    )
+    cfg = AppConfig()
+    backend = resolve_effective_backend(cfg, plan)
+    assert backend == "comfyui"
+    script, env = _build_remote_payload(cfg, plan, backend, "minimax", 65536, "q8_0", "auto", "")
+    assert script == "media_comfyui.sh"
+    assert env["DIFFUSION_FILE"] == "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"
+    assert env["TEXT_ENCODER_FILE"] == "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    assert env["VAE_FILE"] == "vae/minimax_h3_image_vae_fp16.safetensors"
+    assert env["COMFY_ARCH"] == "minimax_h3"

@@ -121,7 +121,7 @@ class ImageGenReq(BaseModel):
     prompt: str
     negative_prompt: str = ""
     size: str = "1024x1024"
-    steps: int = 8
+    steps: int = 0
     cfg_scale: float = 2.5
     seed: int = -1
     n: int = 1
@@ -140,13 +140,15 @@ def generate(req: ImageGenReq):
         w, h = [int(x) for x in req.size.lower().split("x")]
     except Exception:
         w, h = 1024, 1024
+    is_qwen_turbo = "qwen-image-2.1-turbo" in DIFFUSION_MODEL.lower()
+    steps = req.steps if req.steps > 0 else (8 if is_qwen_turbo else 20)
     results = []
     for i in range(max(1, min(req.n, 4))):
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             out_path = tf.name
         cmd = [SD_CLI, "--diffusion-model", DIFFUSION_MODEL, "-p", req.prompt, "-W", str(w), "-H", str(h),
-               "--steps", str(req.steps), "--sampling-method", "euler", "-o", out_path]
-        if "qwen-image-2.1-turbo" in DIFFUSION_MODEL.lower():
+               "--steps", str(steps), "--sampling-method", "euler", "-o", out_path]
+        if is_qwen_turbo:
             cmd += ["--cfg-scale", "1.0", "--diffusion-fa", "--sigmas", "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"]
         else:
             cmd += ["--cfg-scale", str(req.cfg_scale)]

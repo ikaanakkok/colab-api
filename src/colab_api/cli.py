@@ -285,9 +285,13 @@ def _prompt_int(prompt_text: str, default: int) -> int:
 def _predict_backend_for_accel(cfg: AppConfig, plan: ModelPlan, target_gpu: str) -> str:
     g = target_gpu.upper()
     if plan.category == "image":
-        return "sdcpp" if plan.engine == "sdcpp" else "diffusers"
+        if plan.engine == "sdcpp":
+            return "sdcpp"
+        if plan.engine == "comfyui":
+            return "comfyui"
+        return "diffusers"
     if plan.category in {"music", "video"}:
-        return plan.category
+        return "comfyui" if plan.engine == "comfyui" else plan.category
     if GPU_INFO.get(g, GPU_INFO["L4"]).is_tpu:
         if plan.engine == "tpu" or not (plan.first_file or "").lower().endswith(".gguf"):
             return "tpu"
@@ -1765,16 +1769,18 @@ def test(
 def gen_image_cmd(
     prompt: str = typer.Argument(..., help="Image generation prompt."),
     size: str = typer.Option("1024x1024", "--size", help="WidthxHeight, e.g. 1024x1024."),
-    steps: int = typer.Option(8, "--steps", help="Inference steps."),
+    steps: int = typer.Option(0, "--steps", help="Inference steps (0 = use model/server default)."),
     out: Path = typer.Option(Path("output.png"), "--out", "-o", help="Output PNG path."),
 ) -> None:
     """Generate an image using the running Image server."""
     cfg = load_config()
     url = f"http://127.0.0.1:{cfg.local_port}/v1/images/generations"
-    console.print(f"[cyan]Generating image ({size}, {steps} steps)...[/cyan]")
-    resp = httpx.post(url, json={"prompt": prompt, "size": size, "steps": steps}, timeout=300.0)
+    step_txt = f"{steps} steps" if steps > 0 else "default steps"
+    console.print(f"[cyan]Generating image ({size}, {step_txt})...[/cyan]")
+    resp = httpx.post(url, json={"prompt": prompt, "size": size, "steps": steps}, timeout=600.0)
     resp.raise_for_status()
     b64 = resp.json()["data"][0]["b64_json"]
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(base64.b64decode(b64))
     console.print(f"[green]✓ Saved image to {out}[/green]")
 
@@ -1792,6 +1798,7 @@ def gen_music_cmd(
     resp = httpx.post(url, json={"prompt": prompt, "duration": duration}, timeout=300.0)
     resp.raise_for_status()
     b64 = resp.json()["b64_audio"]
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(base64.b64decode(b64))
     console.print(f"[green]✓ Saved audio to {out}[/green]")
 
@@ -1821,6 +1828,7 @@ def gen_video_cmd(
         time.sleep(3.0)
         res = httpx.get(f"{base}/v1/videos/{jid}", timeout=30.0).json()
         if res["status"] == "completed":
+            out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(base64.b64decode(res["b64_video"]))
             console.print(f"[green]✓ Saved video to {out}[/green]")
             return

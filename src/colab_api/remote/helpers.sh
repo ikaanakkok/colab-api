@@ -80,6 +80,21 @@ PY
   fi
 }
 
+vm_unshadow_torch() {
+  local venv="$1"
+  rm -rf "${venv}"/lib/python*/site-packages/torch \
+         "${venv}"/lib/python*/site-packages/torch-*.dist-info \
+         "${venv}"/lib/python*/site-packages/torchgen \
+         "${venv}"/lib/python*/site-packages/torchvision \
+         "${venv}"/lib/python*/site-packages/torchvision-*.dist-info \
+         "${venv}"/lib/python*/site-packages/torchaudio \
+         "${venv}"/lib/python*/site-packages/torchaudio-*.dist-info \
+         "${venv}"/lib/python*/site-packages/nvidia \
+         "${venv}"/lib/python*/site-packages/nvidia_*.dist-info \
+         "${venv}"/lib/python*/site-packages/triton \
+         "${venv}"/lib/python*/site-packages/triton-*.dist-info
+}
+
 vm_stop_backends() {
   local port="$1"
   pkill -f '[l]lama-server' || true
@@ -88,6 +103,7 @@ vm_stop_backends() {
   pkill -f '/content/[s]trata ' || true
   pkill -f '[v]llm serve' || true
   pkill -f '[c]olab_media_server' || true
+  pkill -f '/content/ComfyUI/[m]ain.py' || true
   pkill -f '[s]d-server' || true
   local port_free=false _w
   for _w in $(seq 1 40); do
@@ -102,6 +118,7 @@ vm_stop_backends() {
       pkill -9 -f '/content/[s]trata ' || true
       pkill -9 -f '[v]llm serve' || true
       pkill -9 -f '[c]olab_media_server' || true
+      pkill -9 -f '/content/ComfyUI/[m]ain.py' || true
       pkill -9 -f '[s]d-server' || true
     fi
     sleep 0.5

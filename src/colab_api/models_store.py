@@ -54,22 +54,6 @@ BUILTIN_PRESETS: list[ModelEntry] = [
         is_builtin=True,
     ),
     ModelEntry(
-        name="dense-qwen25-coder-14b",
-        url="https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
-        category="llm",
-        description="Qwen2.5-Coder-14B Instruct (Dense LLM, fits L4 easily)",
-        backend="llama",
-        is_builtin=True,
-    ),
-    ModelEntry(
-        name="moe-qwen3-30b-a3b",
-        url="https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF",
-        category="llm",
-        description="Qwen3-30B-A3B (MoE LLM, auto CPU-MoE offload on L4 / full on A100)",
-        backend="llama",
-        is_builtin=True,
-    ),
-    ModelEntry(
         name="qwen-image-2.1-turbo-uncensored",
         url="https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-GGUF",
         llm_url="https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF/blob/main/Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf",

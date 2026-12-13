@@ -123,11 +123,15 @@ def _load_remote_script(name: str, env_vars: dict[str, str]) -> str:
 def resolve_effective_backend(cfg: AppConfig, plan: ModelPlan) -> str:
     gpu_u = plan.gpu.upper()
     if plan.category == "image":
-        return "sdcpp" if plan.engine == "sdcpp" else "diffusers"
+        if plan.engine == "sdcpp":
+            return "sdcpp"
+        if plan.engine == "comfyui":
+            return "comfyui"
+        return "diffusers"
     if plan.category == "music":
         return "music"
     if plan.category == "video":
-        return "video"
+        return "comfyui" if plan.engine == "comfyui" else "video"
 
     if GPU_INFO.get(gpu_u, GPU_INFO["L4"]).is_tpu:
         return "llama" if cfg.backend == "llama" else plan.engine
@@ -261,6 +265,20 @@ def _build_remote_payload(
 
     if backend == "diffusers":
         return "media_image.sh", common_env
+    if backend == "comfyui":
+        common_env.update(
+            {
+                "DIFFUSION_FILE": plan.first_file,
+                "TEXT_ENCODER_REPO": plan.llm_repo or plan.repo,
+                "TEXT_ENCODER_REV": plan.llm_rev or plan.rev,
+                "TEXT_ENCODER_FILE": plan.llm_file,
+                "VAE_REPO": plan.vae_repo or plan.repo,
+                "VAE_REV": plan.vae_rev or plan.rev,
+                "VAE_FILE": plan.vae_file,
+                "COMFY_ARCH": str((plan.meta or {}).get("comfy_arch") or "generic"),
+            }
+        )
+        return "media_comfyui.sh", common_env
     if backend == "music":
         return "media_music.sh", common_env
     if backend == "video":

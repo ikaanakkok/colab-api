@@ -311,3 +311,97 @@ def test_analyze_model_tpu_llm_and_media_error():
         assert plan_err.errors
         assert "only supports LLM models" in plan_err.errors[0]
         assert plan_err.recommended_gpu == "L4"
+
+
+def test_analyze_comfyui_split_component_repos_and_sdcpp_autopair():
+    minimax_info = RepoInfo(
+        repo="Comfy-Org/MiniMax-H3-Image",
+        rev="main",
+        pipeline_tag="text-to-image",
+        tags=["comfyui", "diffusion-single-file"],
+        files={
+            "diffusion_models/minimax_h3_image_pruned_bf16.safetensors": int(37.47 * GIB),
+            "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors": int(19.54 * GIB),
+            "diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors": int(11.68 * GIB),
+            "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors": int(11.69 * GIB),
+            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors": int(6.84 * GIB),
+            "text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors": int(16.10 * GIB),
+            "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": int(25.28 * GIB),
+            "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors": int(14.61 * GIB),
+            "vae/minimax_h3_image_vae_fp16.safetensors": int(1.09 * GIB),
+        },
+    )
+    with patch("colab_api.preflight.fetch_repo_info", return_value=minimax_info):
+        plan_a100_hm = analyze_model("https://huggingface.co/Comfy-Org/MiniMax-H3-Image", gpu="A100", high_mem=True)
+        assert plan_a100_hm.category == "image"
+        assert plan_a100_hm.engine == "comfyui"
+        assert plan_a100_hm.errors == []
+        assert plan_a100_hm.weights_gib < 65.0
+        assert "nvfp4" not in plan_a100_hm.first_file
+        assert "qwen3vl_32b_minimax_h3_int8_convrot" in plan_a100_hm.llm_file
+        assert plan_a100_hm.vae_file == "vae/minimax_h3_image_vae_fp16.safetensors"
+
+        plan_l4 = analyze_model("https://huggingface.co/Comfy-Org/MiniMax-H3-Image", gpu="L4")
+        assert plan_l4.errors == []
+        assert plan_l4.use_cpu_offload is True
+        assert "nvfp4" not in plan_l4.first_file
+
+        plan_g4 = analyze_model("https://huggingface.co/Comfy-Org/MiniMax-H3-Image", gpu="G4")
+        assert plan_g4.errors == []
+        assert plan_g4.fits_vram is True
+
+    qwen_comfy = RepoInfo(
+        repo="Comfy-Org/Qwen-Image-2.1",
+        rev="main",
+        pipeline_tag="text-to-image",
+        tags=["comfyui", "diffusion-single-file"],
+        files={
+            "diffusion_models/qwen_image_2.1_bf16.safetensors": int(13.25 * GIB),
+            "diffusion_models/qwen_image_2.1_int8_convrot.safetensors": int(6.76 * GIB),
+            "loras/qwen_image_2.1_turbo_lora.safetensors": int(0.85 * GIB),
+            "model_patches/controlnet.safetensors": int(3.52 * GIB),
+            "text_encoders/qwen3vl_8b_bf16.safetensors": int(16.33 * GIB),
+            "text_encoders/qwen3vl_8b_w4a8.safetensors": int(5.88 * GIB),
+            "vae/qwen_image_2.1_vae_bf16.safetensors": int(0.63 * GIB),
+        },
+    )
+    with patch("colab_api.preflight.fetch_repo_info", return_value=qwen_comfy):
+        plan_q = analyze_model("Comfy-Org/Qwen-Image-2.1", gpu="L4")
+        assert plan_q.engine == "comfyui"
+        assert plan_q.errors == []
+        assert plan_q.fits_vram is True
+        assert "int8_convrot" in plan_q.first_file
+        assert "loras/" not in " ".join(plan_q.files)
+        assert "model_patches/" not in " ".join(plan_q.files)
+
+    qwen_gguf = RepoInfo(
+        repo="AtomicChat/Qwen-Image-2.1-Turbo-GGUF",
+        rev="main",
+        pipeline_tag="text-to-image",
+        tags=["gguf", "stable-diffusion.cpp"],
+        files={"Qwen-Image-2.1-Turbo-AD-Q4_K.gguf": 4 * GIB},
+    )
+    enc_gguf = RepoInfo(
+        repo="AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF",
+        rev="main",
+        pipeline_tag="text-to-image",
+        tags=["gguf", "text-encoder"],
+        files={"Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf": 5 * GIB},
+    )
+    with patch("colab_api.preflight.fetch_repo_info", side_effect=[qwen_gguf, enc_gguf]):
+        plan_sd = analyze_model("https://huggingface.co/AtomicChat/Qwen-Image-2.1-Turbo-GGUF", gpu="L4")
+        assert plan_sd.engine == "sdcpp"
+        assert plan_sd.llm_repo == "AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF"
+        assert plan_sd.vae_repo == "Comfy-Org/Qwen-Image-2.1"
+
+    acestep_info = RepoInfo(
+        repo="ACE-Step/ACE-Step-v1-3.5B",
+        rev="main",
+        pipeline_tag="",
+        tags=[],
+        files={"ace_step_transformer/config.json": 512, "ace_step_transformer/diffusion_pytorch_model.safetensors": 6 * GIB},
+    )
+    with patch("colab_api.preflight.fetch_repo_info", return_value=acestep_info):
+        plan_m = analyze_model("ACE-Step/ACE-Step-v1-3.5B", gpu="L4")
+        assert plan_m.category == "music"
+        assert plan_m.engine == "music"

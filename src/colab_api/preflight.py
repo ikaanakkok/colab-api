@@ -285,13 +285,28 @@ def read_hf_config_json(repo: str, rev: str = "main", token: str = "") -> dict[s
     return meta
 
 
+def _is_comfyui_repo(repo_info: RepoInfo) -> bool:
+    if "model_index.json" in repo_info.files:
+        return False
+    tags = set(repo_info.tags)
+    if "comfyui" in tags or "diffusion-single-file" in tags:
+        return True
+    return any(
+        f.lower().startswith(("diffusion_models/", "unet/", "checkpoints/"))
+        and f.lower().endswith(".safetensors")
+        for f in repo_info.files
+    )
+
+
 def detect_category(repo_info: RepoInfo, explicit_type: str | None = None, file_path: str | None = None) -> tuple[str, str]:
     """Return (category, preferred_engine) from metadata, tags, and files."""
     if explicit_type and explicit_type != "auto":
         t = explicit_type.lower()
         if t == "image":
             has_gguf = any(f.lower().endswith(".gguf") for f in repo_info.files)
-            return "image", ("sdcpp" if has_gguf else "diffusers")
+            if has_gguf:
+                return "image", "sdcpp"
+            return "image", ("comfyui" if _is_comfyui_repo(repo_info) else "diffusers")
         if t in {"music", "audio"}:
             return "music", "music"
         if t == "video":
@@ -309,8 +324,11 @@ def detect_category(repo_info: RepoInfo, explicit_type: str | None = None, file_
     ):
         return "video", "video"
 
-    if tag in {"text-to-audio", "text-to-music"} or any(
-        k in tags or k in rlower for k in ("musicgen", "ace-step", "stable-audio", "diffrhythm", "text-to-audio")
+    if (
+        tag in {"text-to-audio", "text-to-music"}
+        or "ace_step_transformer/config.json" in repo_info.files
+        or "music_vocoder/config.json" in repo_info.files
+        or any(k in tags or k in rlower for k in ("musicgen", "ace-step", "stable-audio", "diffrhythm", "text-to-audio"))
     ):
         return "music", "music"
 
@@ -320,12 +338,16 @@ def detect_category(repo_info: RepoInfo, explicit_type: str | None = None, file_
     ):
         if has_gguf or "stable-diffusion.cpp" in tags or (file_path and file_path.lower().endswith(".gguf")):
             return "image", "sdcpp"
+        if _is_comfyui_repo(repo_info):
+            return "image", "comfyui"
         return "image", "diffusers"
 
     if file_path and file_path.lower().endswith(".gguf"):
         return "llm", "llama"
     if has_gguf:
         return "llm", "llama"
+    if _is_comfyui_repo(repo_info):
+        return "image", "comfyui"
     if "model_index.json" in repo_info.files:
         return "image", "diffusers"
     return "llm", "llama"
@@ -802,6 +824,21 @@ def analyze_model(
             ram=ram,
         )
 
+    if detected_engine == "comfyui":
+        return _analyze_media_comfyui(
+            repo_info,
+            category=category,
+            chosen_file=chosen_file,
+            llm_url=llm_url,
+            vae_url=vae_url,
+            slug=slug,
+            spec_name=spec.name,
+            high_mem=high_mem,
+            vram=vram,
+            ram=ram,
+            token=token,
+        )
+
     if category == "image" and detected_engine == "sdcpp":
         return _analyze_image_sdcpp(
             repo_info,
@@ -1245,6 +1282,16 @@ def _analyze_image_sdcpp(
         except Exception:
             pass
 
+    if not llm_file and "qwen-image-2.1" in repo_to_use.lower():
+        llm_repo = "AtomicChat/Qwen-Image-2.1-Turbo-Uncensored-GGUF"
+        llm_rev = "main"
+        llm_file = "Qwen-Image-2.1-Turbo-Uncensored-AD-Q4_K.gguf"
+        try:
+            l_info = fetch_repo_info(llm_repo, llm_rev, token=token)
+            llm_gib = l_info.files.get(llm_file, 0) / GIB or 4.92
+        except Exception:
+            llm_gib = 4.92
+
     if vae_url:
         p_vae = parse_hf_url(vae_url)
         if p_vae and p_vae[2]:
@@ -1299,6 +1346,243 @@ def _analyze_image_sdcpp(
         recommended_gpu_label=rec_label,
         use_cpu_offload=not fits_vram,
         warnings=warnings,
+    )
+
+
+def _pick_comfy_component(
+    candidates: list[str],
+    files: dict[str, int],
+    *,
+    spec_name: str,
+    budget_gib: float,
+    explicit_file: str = "",
+) -> str:
+    """Pick the single best-fitting safetensors variant for a ComfyUI role."""
+    if not candidates:
+        return ""
+    if explicit_file and explicit_file in candidates:
+        return explicit_file
+
+    gpu_u = spec_name.upper()
+    is_blackwell = gpu_u == "G4"
+    supports_fp8 = gpu_u in {"L4", "H100", "G4"}
+
+    pool = list(candidates)
+    if not is_blackwell:
+        non_nvfp4 = [f for f in pool if "nvfp4" not in f.lower()]
+        if non_nvfp4:
+            pool = non_nvfp4
+    if not supports_fp8:
+        no_fp8 = [f for f in pool if "w4a8" not in f.lower() and "fp8" not in f.lower()]
+        if no_fp8:
+            pool = no_fp8
+
+    def _precision_score(fname: str) -> int:
+        low = fname.lower()
+        if "bf16" in low or "fp16" in low or "f16" in low:
+            return 90
+        if "int8" in low:
+            return 80
+        if "fp8" in low:
+            return 75
+        if "nvfp4" in low:
+            return 72 if is_blackwell else 20
+        if "w4a8" in low:
+            return 70 if supports_fp8 else 25
+        if "q8" in low:
+            return 65
+        if "q4" in low or "gptq" in low or "awq" in low:
+            return 50
+        return 60
+
+    fitting = [f for f in pool if (files.get(f, 0) / GIB) <= max(1.0, budget_gib)]
+    if fitting:
+        return max(fitting, key=lambda f: (_precision_score(f), files.get(f, 0)))
+    return min(pool, key=lambda f: (files.get(f, 0) or float("inf"), -_precision_score(f)))
+
+
+def _analyze_media_comfyui(
+    repo_info: RepoInfo,
+    *,
+    category: str,
+    chosen_file: str,
+    llm_url: str,
+    vae_url: str,
+    slug: str,
+    spec_name: str,
+    high_mem: bool,
+    vram: float,
+    ram: float,
+    token: str,
+) -> ModelPlan:
+    """Analyze a ComfyUI split-component repository (diffusion_models / text_encoders / vae)."""
+    files = repo_info.files
+    st_files = sorted(f for f in files if f.lower().endswith(".safetensors"))
+
+    diff_candidates = [f for f in st_files if f.lower().startswith(("diffusion_models/", "unet/"))]
+    if not diff_candidates:
+        diff_candidates = [f for f in st_files if f.lower().startswith("checkpoints/")]
+    if not diff_candidates:
+        diff_candidates = [
+            f
+            for f in st_files
+            if not f.lower().startswith(("text_encoders/", "clip/", "vae/", "loras/", "model_patches/", "controlnet/"))
+        ]
+
+    enc_all = [f for f in st_files if f.lower().startswith(("text_encoders/", "clip/"))]
+    enc_primary = [
+        f
+        for f in enc_all
+        if "_pe_" not in f.lower()
+        and "prompt_enhancer" not in f.lower()
+        and not ("qwen3.5_9b" in f.lower() and any("qwen3vl" in x.lower() or "minimax" in x.lower() for x in enc_all))
+    ]
+    enc_candidates = enc_primary or enc_all
+    vae_candidates = [f for f in st_files if f.lower().startswith("vae/")]
+
+    component_vram_budget = max(8.0, vram - 3.0)
+    diff_file = _pick_comfy_component(
+        diff_candidates,
+        files,
+        spec_name=spec_name,
+        budget_gib=component_vram_budget,
+        explicit_file=chosen_file if chosen_file in diff_candidates else "",
+    )
+
+    llm_repo, llm_rev, llm_file = "", "main", ""
+    if llm_url:
+        p_llm = parse_hf_url(llm_url)
+        if p_llm and p_llm[2]:
+            llm_repo, llm_rev, llm_file = p_llm[0], p_llm[1], p_llm[2]
+    if not llm_file and enc_candidates:
+        llm_repo, llm_rev = repo_info.repo, repo_info.rev
+        llm_file = _pick_comfy_component(enc_candidates, files, spec_name=spec_name, budget_gib=component_vram_budget)
+
+    vae_repo, vae_rev, vae_file = "", "main", ""
+    if vae_url:
+        p_vae = parse_hf_url(vae_url)
+        if p_vae and p_vae[2]:
+            vae_repo, vae_rev, vae_file = p_vae[0], p_vae[1], p_vae[2]
+    if not vae_file and vae_candidates:
+        vae_repo, vae_rev = repo_info.repo, repo_info.rev
+        vae_file = _pick_comfy_component(vae_candidates, files, spec_name=spec_name, budget_gib=component_vram_budget)
+
+    # If the combined weights + activation headroom exceed VRAM, try a tighter per-component budget
+    # so smaller quants (e.g. int8_convrot instead of bf16) keep the whole pipeline comfortably in VRAM.
+    if vram > 0 and not chosen_file and not llm_url:
+        est_total = (files.get(diff_file, 0) + files.get(llm_file, 0) + files.get(vae_file, 0)) / GIB
+        if est_total + 6.0 > vram:
+            tight_budget = max(6.0, (vram - 6.0) * 0.48)
+            d_tight = _pick_comfy_component(diff_candidates, files, spec_name=spec_name, budget_gib=tight_budget)
+            e_tight = _pick_comfy_component(enc_candidates, files, spec_name=spec_name, budget_gib=tight_budget) if enc_candidates else ""
+            tight_total = (files.get(d_tight, 0) + files.get(e_tight, 0) + files.get(vae_file, 0)) / GIB
+            if tight_total < est_total and (tight_total + 6.0 <= vram or est_total + 3.0 > vram):
+                diff_file = d_tight
+                if enc_candidates:
+                    llm_file = e_tight
+
+    diff_gib = (files.get(diff_file, 0) / GIB) if diff_file else 0.0
+    if llm_file:
+        if (llm_repo, llm_rev) == (repo_info.repo, repo_info.rev):
+            enc_gib = files.get(llm_file, 0) / GIB
+        else:
+            try:
+                enc_gib = fetch_repo_info(llm_repo, llm_rev, token=token).files.get(llm_file, 0) / GIB
+            except Exception:
+                enc_gib = 8.0
+    else:
+        enc_gib = 0.0
+    if vae_file:
+        if (vae_repo, vae_rev) == (repo_info.repo, repo_info.rev):
+            vae_gib = files.get(vae_file, 0) / GIB
+        else:
+            try:
+                vae_gib = fetch_repo_info(vae_repo, vae_rev, token=token).files.get(vae_file, 0) / GIB
+            except Exception:
+                vae_gib = 1.0
+    else:
+        vae_gib = 0.0
+
+    weights_gib = diff_gib + enc_gib + vae_gib
+    peak_component_gib = max(diff_gib, enc_gib, vae_gib) + 3.0
+    needed_vram = weights_gib + 3.0
+    fits_vram = vram > 0 and needed_vram <= vram
+    fits_with_offload = vram >= 10.0 and peak_component_gib <= vram + ram * 0.7 and weights_gib <= vram + ram * 0.85
+
+    rlower = repo_info.repo.lower()
+    if "minimax" in rlower and "h3" in rlower:
+        comfy_arch = "minimax_h3"
+    elif "qwen-image" in rlower or "qwen_image" in rlower:
+        comfy_arch = "qwen_image"
+    elif "flux" in rlower:
+        comfy_arch = "flux"
+    elif "sd3" in rlower:
+        comfy_arch = "sd3"
+    else:
+        comfy_arch = "generic"
+
+    infos: list[str] = [f"ComfyUI split-component repo detected ({comfy_arch}) — selecting best variant per role for {spec_name}:"]
+    if diff_file:
+        infos.append(f"  Diffusion: {diff_file} ({diff_gib:.1f} GiB)")
+    if llm_file:
+        infos.append(f"  Encoder:   {llm_file} ({enc_gib:.1f} GiB)")
+    if vae_file:
+        infos.append(f"  VAE:       {vae_file} ({vae_gib:.1f} GiB)")
+
+    warnings: list[str] = []
+    errors: list[str] = []
+    rec_gpu, rec_hm, rec_label = "", False, ""
+    if not diff_file:
+        errors.append(f"No diffusion/checkpoint .safetensors file found in ComfyUI repo {repo_info.repo}.")
+    elif not fits_with_offload:
+        rec_gpu, rec_hm, rec_label = recommend_gpu(peak_component_gib + 2.0, spec_name, high_mem)
+        errors.append(
+            f"ComfyUI {category} model (peak component ~{peak_component_gib:.1f} GiB, selected total {weights_gib:.1f} GiB) "
+            f"is too large for {spec_name} (VRAM {vram:.1f} GiB + RAM {ram:.0f} GiB)."
+        )
+    elif not fits_vram:
+        rec_gpu, rec_hm, rec_label = recommend_gpu(needed_vram, spec_name, high_mem)
+        if not rec_gpu:
+            rec_gpu, rec_hm, rec_label = recommend_gpu(peak_component_gib + 2.0, spec_name, high_mem)
+        warnings.append(
+            f"Selected ComfyUI weights ({weights_gib:.1f} GiB total, peak ~{peak_component_gib:.1f} GiB) exceed "
+            f"{spec_name} VRAM ({vram:.1f} GiB). ComfyUI --lowvram sequential offload will be enabled."
+        )
+
+    selected_files = [f for f in (diff_file, llm_file if llm_repo == repo_info.repo else "", vae_file if vae_repo == repo_info.repo else "") if f]
+    return ModelPlan(
+        category=category,
+        engine="comfyui",
+        repo=repo_info.repo,
+        rev=repo_info.rev,
+        name=repo_info.repo.split("/")[-1],
+        slug=slug,
+        model_type=f"{category}-comfyui",
+        arch=comfy_arch,
+        files=selected_files,
+        first_file=diff_file,
+        weights_gib=weights_gib,
+        llm_repo=llm_repo,
+        llm_rev=llm_rev,
+        llm_file=llm_file,
+        vae_repo=vae_repo,
+        vae_rev=vae_rev,
+        vae_file=vae_file,
+        gpu=spec_name,
+        high_mem=high_mem,
+        vram_gib=vram,
+        ram_gib=ram,
+        needed_vram_gib=needed_vram,
+        fits_vram=fits_vram,
+        fits_with_offload=fits_with_offload,
+        recommended_gpu=rec_gpu,
+        recommended_high_mem=rec_hm,
+        recommended_gpu_label=rec_label,
+        use_cpu_offload=not fits_vram,
+        infos=infos,
+        warnings=warnings,
+        errors=errors,
+        meta={"comfy_arch": comfy_arch},
     )
 
 

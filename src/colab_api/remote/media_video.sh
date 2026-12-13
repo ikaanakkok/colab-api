@@ -7,19 +7,25 @@ ${HF_TOKEN:+export HF_TOKEN="${HF_TOKEN}"}
 __HELPERS__
 
 MEDIA_VENV="/content/media-venv"
-if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, imageio, fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, sentencepiece, imageio, fastapi, uvicorn' >/dev/null 2>&1; then
   ts "Installing video runtime (diffusers + imageio-ffmpeg) into ${MEDIA_VENV}..."
   command -v uv >/dev/null 2>&1 || pip install -q uv
   rm -rf "${MEDIA_VENV}"
   uv venv -q --system-site-packages "${MEDIA_VENV}"
-  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors "imageio[ffmpeg]" ftfy fastapi uvicorn
+  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf "imageio[ffmpeg]" ftfy fastapi uvicorn
+  vm_unshadow_torch "${MEDIA_VENV}"
 fi
 
 export HF_HOME="/content/hf-cache"
 mkdir -p "${HF_HOME}"
 
 cat > /content/colab_media_server.py <<'PY'
-import base64, os, tempfile, threading, uuid
+import base64
+import inspect
+import os
+import tempfile
+import threading
+import uuid
 import torch
 import uvicorn
 from diffusers import DiffusionPipeline
@@ -29,8 +35,20 @@ from pydantic import BaseModel
 
 MODEL_REPO = os.environ["MODEL_REPO"]
 OFFLOAD = os.environ.get("USE_CPU_OFFLOAD", "1") == "1"
+DTYPE = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16
 
-pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+is_wan = "wan" in MODEL_REPO.lower()
+if is_wan:
+    try:
+        from diffusers import AutoencoderKLWan, WanPipeline
+
+        vae = AutoencoderKLWan.from_pretrained(MODEL_REPO, subfolder="vae", torch_dtype=torch.float32)
+        pipe = WanPipeline.from_pretrained(MODEL_REPO, vae=vae, torch_dtype=DTYPE)
+    except Exception:
+        pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=DTYPE)
+else:
+    pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=DTYPE)
+
 if hasattr(pipe, "vae"):
     if hasattr(pipe.vae, "enable_tiling"):
         pipe.vae.enable_tiling()
@@ -41,9 +59,11 @@ if OFFLOAD and hasattr(pipe, "enable_model_cpu_offload"):
 else:
     pipe.to("cuda")
 
+CALL_SIG = inspect.signature(pipe.__call__)
 lock = threading.Lock()
 jobs: dict[str, dict] = {}
 app = FastAPI(title="colab-api Video server")
+
 
 class VideoReq(BaseModel):
     prompt: str
@@ -55,20 +75,26 @@ class VideoReq(BaseModel):
     steps: int = 30
     seed: int = -1
 
+
 def _run_job(jid: str, req: VideoReq) -> None:
     jobs[jid]["status"] = "running"
     try:
         gen = torch.Generator(device="cuda").manual_seed(req.seed) if req.seed >= 0 else None
+        num_frames = req.num_frames
+        if is_wan:
+            num_frames = max(5, ((max(1, num_frames) - 1) // 4) * 4 + 1)
         kwargs = {
             "prompt": req.prompt,
             "width": req.width,
             "height": req.height,
-            "num_frames": req.num_frames,
+            "num_frames": num_frames,
             "num_inference_steps": req.steps,
         }
-        if req.negative_prompt:
+        if "guidance_scale" in CALL_SIG.parameters:
+            kwargs["guidance_scale"] = 5.0
+        if req.negative_prompt and "negative_prompt" in CALL_SIG.parameters:
             kwargs["negative_prompt"] = req.negative_prompt
-        if gen is not None:
+        if gen is not None and "generator" in CALL_SIG.parameters:
             kwargs["generator"] = gen
         with lock:
             out = pipe(**kwargs)
@@ -85,13 +111,16 @@ def _run_job(jid: str, req: VideoReq) -> None:
         jobs[jid]["status"] = "failed"
         jobs[jid]["error"] = str(exc)
 
+
 @app.get("/health")
 def health():
     return {"status": "ok", "engine": "video", "model": MODEL_REPO}
 
+
 @app.get("/v1/models")
 def models():
     return {"object": "list", "data": [{"id": "active-model", "object": "model"}]}
+
 
 @app.post("/v1/videos/generations")
 def create_job(req: VideoReq):
@@ -100,11 +129,13 @@ def create_job(req: VideoReq):
     threading.Thread(target=_run_job, args=(jid, req), daemon=True).start()
     return {"id": jid, "status": "queued"}
 
+
 @app.get("/v1/videos/{job_id}")
 def get_job(job_id: str):
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     return jobs[job_id]
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ["PORT"]), log_level="warning")
