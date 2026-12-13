@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -86,7 +87,10 @@ def anthropic_to_openai_request(payload: dict[str, Any], active_model: str) -> d
                             },
                         }
                     )
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts) if text_parts else None}
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "\n".join(text_parts) if text_parts else (None if tool_calls else ""),
+            }
             if tool_calls:
                 assistant_msg["tool_calls"] = tool_calls
             messages.append(assistant_msg)
@@ -101,7 +105,12 @@ def anthropic_to_openai_request(payload: dict[str, Any], active_model: str) -> d
                         messages.append({"role": "user", "content": _convert_user_content(normal_blocks)})
                         normal_blocks = []
                     tool_content = block.get("content")
-                    text_val = tool_content if isinstance(tool_content, str) else _extract_text_blocks(tool_content)
+                    if isinstance(tool_content, str):
+                        text_val = tool_content
+                    else:
+                        text_val = _extract_text_blocks(tool_content)
+                        if not text_val and tool_content:
+                            text_val = json.dumps(tool_content, ensure_ascii=False)
                     messages.append(
                         {
                             "role": "tool",
@@ -140,7 +149,7 @@ def anthropic_to_openai_request(payload: dict[str, Any], active_model: str) -> d
                     "function": {
                         "name": t["name"],
                         "description": t.get("description", ""),
-                        "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                        "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
                     },
                 }
             )
@@ -205,13 +214,16 @@ def openai_to_anthropic_response(data: dict[str, Any], requested_model: str) -> 
         content_blocks.append({"type": "text", "text": ""})
 
     usage = data.get("usage") or {}
+    stop_reason = _map_finish_reason(choice.get("finish_reason"))
+    if msg.get("tool_calls") and stop_reason == "end_turn":
+        stop_reason = "tool_use"
     return {
         "id": f"msg_{data.get('id') or uuid.uuid4().hex[:16]}",
         "type": "message",
         "role": "assistant",
         "model": requested_model,
         "content": content_blocks,
-        "stop_reason": _map_finish_reason(choice.get("finish_reason")),
+        "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {
             "input_tokens": int(usage.get("prompt_tokens") or 0),
@@ -227,6 +239,8 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
 async def stream_openai_to_anthropic(
     lines: AsyncIterator[str],
     requested_model: str,
+    *,
+    keepalive_interval: float = 10.0,
 ) -> AsyncIterator[bytes]:
     msg_id = f"msg_{uuid.uuid4().hex[:16]}"
     yield _sse(
@@ -249,6 +263,7 @@ async def stream_openai_to_anthropic(
     block_idx = -1
     active_kind: str | None = None  # thinking | text | tool
     tool_indices: dict[int, int] = {}
+    closed_blocks: set[int] = set()
     stop_reason = "end_turn"
     input_tokens = 0
     output_tokens = 0
@@ -257,99 +272,130 @@ async def stream_openai_to_anthropic(
         nonlocal active_kind
         if active_kind is not None and block_idx >= 0:
             active_kind = None
+            closed_blocks.add(block_idx)
             return [_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})]
         return []
 
-    async for line in lines:
-        if not line or not line.startswith("data: "):
-            continue
-        raw = line[6:].strip()
-        if raw == "[DONE]":
-            break
+    async def _next_item() -> tuple[bool, str]:
         try:
-            chunk = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+            return True, await anext(it)
+        except StopAsyncIteration:
+            return False, ""
 
-        usage = chunk.get("usage")
-        if isinstance(usage, dict):
-            input_tokens = int(usage.get("prompt_tokens") or input_tokens)
-            output_tokens = int(usage.get("completion_tokens") or output_tokens)
+    it = aiter(lines)
+    next_task: asyncio.Task[tuple[bool, str]] | None = None
+    try:
+        while True:
+            if next_task is None:
+                next_task = asyncio.create_task(_next_item())
+            if keepalive_interval > 0:
+                done, _ = await asyncio.wait({next_task}, timeout=keepalive_interval)
+                if not done:
+                    yield _sse("ping", {"type": "ping"})
+                    continue
+            has_item, line = await next_task
+            next_task = None
+            if not has_item:
+                break
 
-        choices = chunk.get("choices") or []
-        if not choices:
-            continue
-        choice = choices[0]
-        if choice.get("finish_reason"):
-            stop_reason = _map_finish_reason(choice["finish_reason"])
+            if not line or not line.startswith("data: "):
+                continue
+            raw = line[6:].strip()
+            if raw == "[DONE]":
+                break
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
 
-        delta = choice.get("delta") or {}
+            usage = chunk.get("usage")
+            if isinstance(usage, dict):
+                input_tokens = int(usage.get("prompt_tokens") or input_tokens)
+                output_tokens = int(usage.get("completion_tokens") or output_tokens)
 
-        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
-        if reasoning_delta:
-            if active_kind != "thinking":
-                for ev in close_active():
-                    yield ev
-                block_idx += 1
-                active_kind = "thinking"
-                yield _sse(
-                    "content_block_start",
-                    {"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}},
-                )
-            yield _sse(
-                "content_block_delta",
-                {"type": "content_block_delta", "index": block_idx, "delta": {"type": "thinking_delta", "thinking": reasoning_delta}},
-            )
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            if choice.get("finish_reason"):
+                stop_reason = _map_finish_reason(choice["finish_reason"])
 
-        text_delta = delta.get("content")
-        if text_delta:
-            if active_kind != "text":
-                for ev in close_active():
-                    yield ev
-                block_idx += 1
-                active_kind = "text"
-                yield _sse(
-                    "content_block_start",
-                    {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}},
-                )
-            yield _sse(
-                "content_block_delta",
-                {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": text_delta}},
-            )
+            delta = choice.get("delta") or {}
 
-        for tc in delta.get("tool_calls") or []:
-            tc_idx = int(tc.get("index", 0))
-            if tc_idx not in tool_indices:
-                for ev in close_active():
-                    yield ev
-                block_idx += 1
-                active_kind = "tool"
-                tool_indices[tc_idx] = block_idx
-                fn = tc.get("function") or {}
-                yield _sse(
-                    "content_block_start",
-                    {
-                        "type": "content_block_start",
-                        "index": block_idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
-                            "name": fn.get("name", ""),
-                            "input": {},
-                        },
-                    },
-                )
-            cur_idx = tool_indices[tc_idx]
-            fn = tc.get("function") or {}
-            args_part = fn.get("arguments")
-            if args_part:
+            reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning_delta:
+                if active_kind != "thinking":
+                    for ev in close_active():
+                        yield ev
+                    block_idx += 1
+                    active_kind = "thinking"
+                    yield _sse(
+                        "content_block_start",
+                        {"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}},
+                    )
                 yield _sse(
                     "content_block_delta",
-                    {"type": "content_block_delta", "index": cur_idx, "delta": {"type": "input_json_delta", "partial_json": args_part}},
+                    {"type": "content_block_delta", "index": block_idx, "delta": {"type": "thinking_delta", "thinking": reasoning_delta}},
                 )
+
+            text_delta = delta.get("content")
+            if text_delta:
+                if active_kind != "text":
+                    for ev in close_active():
+                        yield ev
+                    block_idx += 1
+                    active_kind = "text"
+                    yield _sse(
+                        "content_block_start",
+                        {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}},
+                    )
+                yield _sse(
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": text_delta}},
+                )
+
+            for tc in delta.get("tool_calls") or []:
+                tc_idx = int(tc.get("index", 0))
+                if tc_idx not in tool_indices:
+                    for ev in close_active():
+                        yield ev
+                    block_idx += 1
+                    active_kind = "tool"
+                    tool_indices[tc_idx] = block_idx
+                    fn = tc.get("function") or {}
+                    yield _sse(
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                                "name": fn.get("name", ""),
+                                "input": {},
+                            },
+                        },
+                    )
+                cur_idx = tool_indices[tc_idx]
+                fn = tc.get("function") or {}
+                args_part = fn.get("arguments")
+                if args_part and cur_idx not in closed_blocks:
+                    yield _sse(
+                        "content_block_delta",
+                        {"type": "content_block_delta", "index": cur_idx, "delta": {"type": "input_json_delta", "partial_json": args_part}},
+                    )
+    finally:
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            try:
+                await next_task
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
 
     for ev in close_active():
         yield ev
+    if tool_indices and stop_reason == "end_turn":
+        stop_reason = "tool_use"
     yield _sse(
         "message_delta",
         {

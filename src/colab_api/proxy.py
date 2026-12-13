@@ -364,7 +364,10 @@ def create_app() -> FastAPI:
         if denied := _auth_failed(request):
             return denied
         if state["shutting_down"]:
-            return JSONResponse(status_code=503, content={"error": "Server is shutting down"})
+            return JSONResponse(
+                status_code=503,
+                content={"type": "error", "error": {"type": "api_error", "message": "Server is shutting down"}},
+            )
         client = client_holder["client"]
         assert client is not None
 
@@ -379,7 +382,10 @@ def create_app() -> FastAPI:
                 upstream_resp = await client.send(req, stream=True)
             except Exception as exc:
                 end_request(rid, 502)
-                return JSONResponse(status_code=502, content={"error": f"Upstream unavailable: {exc}"})
+                return JSONResponse(
+                    status_code=502,
+                    content={"type": "error", "error": {"type": "api_error", "message": f"Upstream unavailable: {exc}"}},
+                )
 
             if upstream_resp.status_code >= 400:
                 body = await upstream_resp.aread()
@@ -432,7 +438,10 @@ def create_app() -> FastAPI:
             return JSONResponse(openai_to_anthropic_response(data, req_model))
         except Exception as exc:
             end_request(rid, 502)
-            return JSONResponse(status_code=502, content={"error": f"Upstream unavailable: {exc}"})
+            return JSONResponse(
+                status_code=502,
+                content={"type": "error", "error": {"type": "api_error", "message": f"Upstream unavailable: {exc}"}},
+            )
 
     @app.post("/v1/responses")
     async def openai_responses(request: Request):
@@ -504,7 +513,10 @@ def create_app() -> FastAPI:
             return JSONResponse(openai_to_responses_response(data, req_model))
         except Exception as exc:
             end_request(rid, 502)
-            return JSONResponse(status_code=502, content={"error": f"Upstream unavailable: {exc}"})
+            return JSONResponse(
+                status_code=502,
+                content={"type": "error", "error": {"type": "api_error", "message": f"Upstream unavailable: {exc}"}},
+            )
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     async def proxy_all(request: Request, full_path: str):
@@ -604,8 +616,33 @@ def create_app() -> FastAPI:
             final_in: int | None = None
             final_out: int | None = None
             buf = ""
+            it = aiter(upstream_resp.aiter_raw())
+
+            async def _next_chunk() -> tuple[bool, bytes]:
+                try:
+                    return True, await anext(it)
+                except StopAsyncIteration:
+                    return False, b""
+
+            next_task: asyncio.Task[tuple[bool, bytes]] | None = None
             try:
-                async for chunk in upstream_resp.aiter_raw():
+                while True:
+                    if not is_sse:
+                        has_chunk, chunk = await _next_chunk()
+                        if not has_chunk:
+                            break
+                    else:
+                        if next_task is None:
+                            next_task = asyncio.create_task(_next_chunk())
+                        done, _ = await asyncio.wait({next_task}, timeout=10.0)
+                        if not done:
+                            yield b": keepalive\n\n"
+                            continue
+                        has_chunk, chunk = await next_task
+                        next_task = None
+                        if not has_chunk:
+                            break
+
                     state["last_activity"] = time.monotonic()
                     if is_sse:
                         buf += chunk.decode("utf-8", "replace")
@@ -618,6 +655,12 @@ def create_app() -> FastAPI:
                                 final_out = o_t
                     yield chunk
             finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration):
+                        pass
                 await upstream_resp.aclose()
                 end_request(rid, upstream_resp.status_code, final_in, final_out)
 

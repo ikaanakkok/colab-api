@@ -237,23 +237,34 @@ def test_proxy_end_to_end_streaming_metrics(monkeypatch):
             assert r2.status_code == 200
             assert "response.completed" in r2.text
 
-            # 3) OpenAI /v1/chat/completions non-streaming
+            # 3) OpenAI /v1/models (proxy_all non-SSE) and /v1/chat/completions (non-streaming + streaming)
+            rmodels = client.get("/v1/models")
+            assert rmodels.status_code == 200
+            assert rmodels.json()["data"][0]["id"] == "active-model"
+
             r3 = client.post(
                 "/v1/chat/completions",
                 json={"model": "active-model", "messages": [{"role": "user", "content": "hi"}]},
             )
             assert r3.status_code == 200
 
+            r4 = client.post(
+                "/v1/chat/completions",
+                json={"model": "active-model", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert r4.status_code == 200
+            assert "[DONE]" in r4.text
+
             m = client.get("/_metrics").json()
-            assert m["total_requests"] == 3
-            assert m["total_output_tokens"] == 18  # 8 + 8 + 2
-            assert m["total_input_tokens"] == 29   # 12 + 12 + 5
+            assert m["total_requests"] == 5
+            assert m["total_output_tokens"] == 26  # 8 + 8 + 2 + 8
+            assert m["total_input_tokens"] == 41   # 12 + 12 + 5 + 12
             assert m["last_tok_s"] > 0
             assert m["avg_tok_s"] > 0
-            assert len(m["recent_requests"]) == 3
+            assert len(m["recent_requests"]) == 5
             assert all("ttft_s" in r for r in m["recent_requests"])
             paths = {r["path"] for r in m["recent_requests"]}
-            assert paths == {"/v1/messages", "/v1/responses", "/v1/chat/completions"}
+            assert paths == {"/v1/models", "/v1/messages", "/v1/responses", "/v1/chat/completions"}
     finally:
         srv.shutdown()
         srv.server_close()
@@ -287,3 +298,67 @@ def test_proxy_api_key_cors_and_watchdog_trigger(monkeypatch):
         wd = client.get("/_watchdog").json()
         assert wd["shutting_down"] is True
         assert mock_kill.called
+
+
+def test_anthropic_edge_cases_and_keepalive_pings():
+    # Assistant thinking-only turn uses "" (not None), input_schema None falls back cleanly, tool_result dict dumps JSON
+    anth_req = {
+        "model": "claude-sonnet-4-5",
+        "tools": [{"name": "ping", "input_schema": None}],
+        "messages": [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": {"ok": True}}]},
+        ],
+    }
+    oai = anthropic_to_openai_request(anth_req, active_model="active-model")
+    assert oai["messages"][0] == {"role": "assistant", "content": ""}
+    assert oai["messages"][1] == {"role": "tool", "tool_call_id": "t1", "content": '{"ok": true}'}
+    assert oai["tools"][0]["function"]["parameters"] == {"type": "object", "properties": {}}
+
+    # Non-streaming tool_calls forces stop_reason == "tool_use" even if finish_reason == "stop"
+    oai_resp = {
+        "id": "chat-tc",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"content": None, "tool_calls": [{"id": "c1", "function": {"name": "ping", "arguments": "{}"}}]},
+            }
+        ],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+    }
+    anth_resp = openai_to_anthropic_response(oai_resp, "claude-sonnet-4-5")
+    assert anth_resp["stop_reason"] == "tool_use"
+
+    # Streaming keepalive pings + tool_use stop_reason fallback
+    async def _collect_slow():
+        async def slow_lines():
+            await asyncio.sleep(0.12)
+            yield 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ping","arguments":"{}"}}]},"finish_reason":"stop"}]}'
+            yield "data: [DONE]"
+
+        out = []
+        async for b in stream_openai_to_anthropic(slow_lines(), "claude-sonnet-4-5", keepalive_interval=0.04):
+            out.append(b.decode("utf-8"))
+        return "".join(out)
+
+    sse = asyncio.run(_collect_slow())
+    assert "event: ping" in sse
+    assert '"stop_reason": "tool_use"' in sse
+    assert "event: message_stop" in sse
+
+
+def test_responses_stream_keepalive():
+    async def _collect_slow():
+        async def slow_lines():
+            await asyncio.sleep(0.12)
+            yield 'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}'
+            yield "data: [DONE]"
+
+        out = []
+        async for b in stream_openai_to_responses(slow_lines(), "gpt-5", keepalive_interval=0.04):
+            out.append(b.decode("utf-8"))
+        return "".join(out)
+
+    sse = asyncio.run(_collect_slow())
+    assert ": keepalive" in sse
+    assert "event: response.completed" in sse

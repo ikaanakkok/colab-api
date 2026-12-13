@@ -41,6 +41,8 @@ def configure_opencode(
     model_id: str,
     ctx_size: int,
     config_file: Path | None = None,
+    *,
+    api_key: str = "",
 ) -> Path:
     path = config_file or (Path.home() / ".config" / "opencode" / "opencode.json")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +54,7 @@ def configure_opencode(
     providers["colab-api"] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "colab-api (Google Colab)",
-        "options": {"baseURL": f"{base_url}/v1"},
+        "options": {"baseURL": f"{base_url}/v1", "apiKey": api_key or "colab-api"},
         "models": {
             model_id: {
                 "name": f"{model_id} (Colab)",
@@ -70,6 +72,8 @@ def configure_pi(
     model_id: str,
     ctx_size: int,
     models_files: list[Path] | None = None,
+    *,
+    api_key: str = "",
 ) -> list[Path]:
     targets = models_files
     if targets is None:
@@ -86,7 +90,7 @@ def configure_pi(
         providers["colab-api"] = {
             "baseUrl": f"{base_url}/v1",
             "api": "openai-completions",
-            "apiKey": "colab-api",
+            "apiKey": api_key or "colab-api",
             "models": [
                 {
                     "id": model_id,
@@ -132,7 +136,7 @@ def configure_codex(
     return path
 
 
-def claude_env(base_url: str, model_id: str, api_key: str = "") -> dict[str, str]:
+def claude_env(base_url: str, model_id: str, api_key: str = "", ctx_size: int = 0) -> dict[str, str]:
     env = os.environ.copy()
     env["ANTHROPIC_BASE_URL"] = base_url  # Claude Code appends /v1/messages automatically
     env["ANTHROPIC_AUTH_TOKEN"] = api_key or "colab-api"
@@ -142,6 +146,8 @@ def claude_env(base_url: str, model_id: str, api_key: str = "") -> dict[str, str
     env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model_id
     env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model_id
     env["CLAUDE_CODE_SUBAGENT_MODEL"] = model_id
+    if ctx_size > 0:
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(ctx_size)
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["DISABLE_TELEMETRY"] = "1"
     env["DISABLE_ERROR_REPORTING"] = "1"
@@ -166,11 +172,12 @@ def launch_agent(
     base_url = f"http://127.0.0.1:{local_port}"
 
     if name == "claude":
-        env = claude_env(base_url, model_id, api_key=api_key)
+        env = claude_env(base_url, model_id, api_key=api_key, ctx_size=ctx_size)
         console.print(f"[green]✓ Claude Code configured for[/green] {base_url} (Anthropic /v1/messages, model={model_id})")
         if configure_only:
+            ctx_part = f" CLAUDE_CODE_MAX_CONTEXT_TOKENS={ctx_size}" if ctx_size > 0 else ""
             console.print(
-                f"\nRun manually:\n  [bold]ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={env['ANTHROPIC_AUTH_TOKEN']} claude --model {model_id}[/bold]"
+                f"\nRun manually:\n  [bold]ANTHROPIC_BASE_URL={base_url} ANTHROPIC_AUTH_TOKEN={env['ANTHROPIC_AUTH_TOKEN']} ANTHROPIC_API_KEY=\"\"{ctx_part} claude --model {model_id}[/bold]"
             )
             return 0
         exe = shutil.which("claude")
@@ -202,7 +209,7 @@ def launch_agent(
         return proc.returncode
 
     if name == "opencode":
-        cfg_path = configure_opencode(base_url, model_id, ctx_size)
+        cfg_path = configure_opencode(base_url, model_id, ctx_size, api_key=api_key)
         console.print(f"[green]✓ OpenCode configured[/green] in [cyan]{cfg_path}[/cyan] (provider=[bold]colab-api[/bold])")
         if configure_only:
             console.print(f"\nRun manually:\n  [bold]opencode[/bold]  (select model [cyan]colab-api/{model_id}[/cyan])")
@@ -214,7 +221,7 @@ def launch_agent(
         return subprocess.run([exe]).returncode
 
     if name == "pi":
-        paths = configure_pi(base_url, model_id, ctx_size)
+        paths = configure_pi(base_url, model_id, ctx_size, api_key=api_key)
         for p in paths:
             console.print(f"[green]✓ Pi configured[/green] in [cyan]{p}[/cyan] (provider=[bold]colab-api[/bold])")
         if configure_only:

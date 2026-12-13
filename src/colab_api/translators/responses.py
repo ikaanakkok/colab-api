@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -169,6 +170,8 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
 async def stream_openai_to_responses(
     lines: AsyncIterator[str],
     requested_model: str,
+    *,
+    keepalive_interval: float = 10.0,
 ) -> AsyncIterator[bytes]:
     resp_id = f"resp_{uuid.uuid4().hex[:16]}"
     msg_item_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -192,96 +195,124 @@ async def stream_openai_to_responses(
     tool_items: dict[int, dict[str, Any]] = {}
     usage_obj = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
-    async for line in lines:
-        if not line or not line.startswith("data: "):
-            continue
-        raw = line[6:].strip()
-        if raw == "[DONE]":
-            break
+    async def _next_item() -> tuple[bool, str]:
         try:
-            chunk = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+            return True, await anext(it)
+        except StopAsyncIteration:
+            return False, ""
 
-        usage = chunk.get("usage")
-        if isinstance(usage, dict):
-            usage_obj = {
-                "input_tokens": int(usage.get("prompt_tokens") or 0),
-                "output_tokens": int(usage.get("completion_tokens") or 0),
-                "total_tokens": int(usage.get("total_tokens") or 0),
-            }
+    it = aiter(lines)
+    next_task: asyncio.Task[tuple[bool, str]] | None = None
+    try:
+        while True:
+            if next_task is None:
+                next_task = asyncio.create_task(_next_item())
+            if keepalive_interval > 0:
+                done, _ = await asyncio.wait({next_task}, timeout=keepalive_interval)
+                if not done:
+                    yield b": keepalive\n\n"
+                    continue
+            has_item, line = await next_task
+            next_task = None
+            if not has_item:
+                break
 
-        choices = chunk.get("choices") or []
-        if not choices:
-            continue
-        delta = choices[0].get("delta") or {}
+            if not line or not line.startswith("data: "):
+                continue
+            raw = line[6:].strip()
+            if raw == "[DONE]":
+                break
+            try:
+                chunk = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
 
-        text_delta = delta.get("content")
-        if text_delta:
-            if not text_started:
-                text_started = True
-                text_output_idx = next_output_idx
-                next_output_idx += 1
-                msg_item = {
-                    "id": msg_item_id,
-                    "type": "message",
-                    "status": "in_progress",
-                    "role": "assistant",
-                    "content": [],
+            usage = chunk.get("usage")
+            if isinstance(usage, dict):
+                usage_obj = {
+                    "input_tokens": int(usage.get("prompt_tokens") or 0),
+                    "output_tokens": int(usage.get("completion_tokens") or 0),
+                    "total_tokens": int(usage.get("total_tokens") or 0),
                 }
-                yield _sse("response.output_item.added", {"output_index": text_output_idx, "item": msg_item})
+
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+
+            text_delta = delta.get("content")
+            if text_delta:
+                if not text_started:
+                    text_started = True
+                    text_output_idx = next_output_idx
+                    next_output_idx += 1
+                    msg_item = {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    }
+                    yield _sse("response.output_item.added", {"output_index": text_output_idx, "item": msg_item})
+                    yield _sse(
+                        "response.content_part.added",
+                        {
+                            "item_id": msg_item_id,
+                            "output_index": text_output_idx,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []},
+                        },
+                    )
+                accumulated_text.append(text_delta)
                 yield _sse(
-                    "response.content_part.added",
+                    "response.output_text.delta",
                     {
                         "item_id": msg_item_id,
                         "output_index": text_output_idx,
                         "content_index": 0,
-                        "part": {"type": "output_text", "text": "", "annotations": []},
+                        "delta": text_delta,
                     },
                 )
-            accumulated_text.append(text_delta)
-            yield _sse(
-                "response.output_text.delta",
-                {
-                    "item_id": msg_item_id,
-                    "output_index": text_output_idx,
-                    "content_index": 0,
-                    "delta": text_delta,
-                },
-            )
 
-        for tc in delta.get("tool_calls") or []:
-            tc_idx = int(tc.get("index", 0))
-            fn = tc.get("function") or {}
-            if tc_idx not in tool_items:
-                out_idx = next_output_idx
-                next_output_idx += 1
-                item_id = f"fc_{uuid.uuid4().hex[:12]}"
-                call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-                item = {
-                    "id": item_id,
-                    "type": "function_call",
-                    "status": "in_progress",
-                    "call_id": call_id,
-                    "name": fn.get("name", ""),
-                    "arguments": "",
-                    "_output_index": out_idx,
-                }
-                tool_items[tc_idx] = item
-                public_item = {k: v for k, v in item.items() if not k.startswith("_")}
-                yield _sse("response.output_item.added", {"output_index": out_idx, "item": public_item})
-            item = tool_items[tc_idx]
-            args_part = fn.get("arguments")
-            if args_part:
-                item["arguments"] += args_part
-                yield _sse(
-                    "response.function_call_arguments.delta",
-                    {
-                        "item_id": item["id"],
-                        "output_index": item["_output_index"],
-                        "delta": args_part,
-                    },
-                )
+            for tc in delta.get("tool_calls") or []:
+                tc_idx = int(tc.get("index", 0))
+                fn = tc.get("function") or {}
+                if tc_idx not in tool_items:
+                    out_idx = next_output_idx
+                    next_output_idx += 1
+                    item_id = f"fc_{uuid.uuid4().hex[:12]}"
+                    call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                    item = {
+                        "id": item_id,
+                        "type": "function_call",
+                        "status": "in_progress",
+                        "call_id": call_id,
+                        "name": fn.get("name", ""),
+                        "arguments": "",
+                        "_output_index": out_idx,
+                    }
+                    tool_items[tc_idx] = item
+                    public_item = {k: v for k, v in item.items() if not k.startswith("_")}
+                    yield _sse("response.output_item.added", {"output_index": out_idx, "item": public_item})
+                item = tool_items[tc_idx]
+                args_part = fn.get("arguments")
+                if args_part:
+                    item["arguments"] += args_part
+                    yield _sse(
+                        "response.function_call_arguments.delta",
+                        {
+                            "item_id": item["id"],
+                            "output_index": item["_output_index"],
+                            "delta": args_part,
+                        },
+                    )
+    finally:
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            try:
+                await next_task
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
 
     final_output: list[dict[str, Any]] = []
     if text_started:

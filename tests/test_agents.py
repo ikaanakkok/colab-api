@@ -19,13 +19,19 @@ def test_agent_config_writers_preserve_existing(tmp_path):
     oc_data = json.loads(oc_file.read_text(encoding="utf-8"))
     assert "existing" in oc_data["provider"]
     assert oc_data["provider"]["colab-api"]["options"]["baseURL"] == "http://127.0.0.1:8000/v1"
+    assert oc_data["provider"]["colab-api"]["options"]["apiKey"] == "colab-api"
+
+    configure_opencode("http://127.0.0.1:8000", "qwen4-35b-a3b", 65536, config_file=oc_file, api_key="custom-oc")
+    oc_data2 = json.loads(oc_file.read_text(encoding="utf-8"))
+    assert oc_data2["provider"]["colab-api"]["options"]["apiKey"] == "custom-oc"
 
     pi_file = tmp_path / "models.json"
     pi_file.write_text(json.dumps({"providers": {"anthropic": {"baseUrl": "https://api.anthropic.com"}}}), encoding="utf-8")
-    configure_pi("http://127.0.0.1:8000", "qwen4-35b-a3b", 65536, models_files=[pi_file])
+    configure_pi("http://127.0.0.1:8000", "qwen4-35b-a3b", 65536, models_files=[pi_file], api_key="custom-pi")
     pi_data = json.loads(pi_file.read_text(encoding="utf-8"))
     assert "anthropic" in pi_data["providers"]
     assert pi_data["providers"]["colab-api"]["api"] == "openai-completions"
+    assert pi_data["providers"]["colab-api"]["apiKey"] == "custom-pi"
 
     codex_file = tmp_path / "config.toml"
     codex_file.write_text('model = "gpt-5.4"\n\n[projects."/tmp"]\ntrust_level = "trusted"\n', encoding="utf-8")
@@ -37,9 +43,10 @@ def test_agent_config_writers_preserve_existing(tmp_path):
     assert 'wire_api = "responses"' in txt
     assert txt.count("[profiles.colab-api]") == 1
 
-    env = claude_env("http://127.0.0.1:8000", "qwen4-35b-a3b")
+    env = claude_env("http://127.0.0.1:8000", "qwen4-35b-a3b", ctx_size=65536)
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8000"
     assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "qwen4-35b-a3b"
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
     assert env["DISABLE_TELEMETRY"] == "1"
     assert env["DISABLE_ERROR_REPORTING"] == "1"
 

@@ -155,7 +155,7 @@ elif [[ "${CPU_MOE:-none}" != "none" && "${CPU_MOE:-none}" != "" ]]; then
   CMD+=(--n-cpu-moe "${CPU_MOE}")
 fi
 
-if [[ "${USE_NO_MMAP:-0}" == "1" ]]; then
+if [[ "${USE_NO_MMAP:-0}" == "1" ]] && "${SERVER_BIN}" --help 2>&1 | grep -q -- '--no-mmap'; then
   CMD+=(--no-mmap)
 fi
 
