@@ -1,0 +1,11 @@
+.pids/
+__pycache__/
+*.pyc
+.DS_Store
+.backup/
+config.env
+.env
+dist/
+build/
+*.egg-info/
+.pytest_cache/
