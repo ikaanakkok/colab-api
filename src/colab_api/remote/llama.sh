@@ -85,7 +85,7 @@ else
   SERVER_LD_PATH="/content:${LD_LIBRARY_PATH:-}"
 fi
 
-# ---------- 2) Download model shards + 16-bit n-gram in minimal HF calls ----------
+# ---------- 2) Download model shards, 16-bit n-gram, and optional addons ----------
 export HF_XET_HIGH_PERFORMANCE=1
 DEST="${LOCAL_MODEL_ROOT}/custom/${MODEL_SLUG}"
 mkdir -p "${DEST}"
@@ -101,6 +101,33 @@ for f in ${MODEL_FILES}; do
 done
 if [[ -n "${NGRAM_PATH}" && "${NGRAM_REPO:-}" == "${MODEL_REPO}" && ! -f "${NGRAM_PATH}" ]]; then
   MISSING_SAME_REPO+=("${NGRAM_FILE}")
+fi
+if [[ -n "${MMPROJ_FILE:-}" && "${MMPROJ_REPO:-}" == "${MODEL_REPO}" && "${MMPROJ_REV:-${MODEL_REV}}" == "${MODEL_REV}" && ! -f "${DEST}/${MMPROJ_FILE}" ]]; then
+  MISSING_SAME_REPO+=("${MMPROJ_FILE}")
+fi
+if [[ -n "${DRAFT_FILE:-}" && "${DRAFT_REPO:-}" == "${MODEL_REPO}" && "${DRAFT_REV:-${MODEL_REV}}" == "${MODEL_REV}" && ! -f "${DEST}/${DRAFT_FILE}" ]]; then
+  MISSING_SAME_REPO+=("${DRAFT_FILE}")
+fi
+if [[ -n "${CHAT_TEMPLATE_FILE:-}" && "${CHAT_TEMPLATE_REPO:-}" == "${MODEL_REPO}" && "${CHAT_TEMPLATE_REV:-${MODEL_REV}}" == "${MODEL_REV}" && ! -f "${DEST}/${CHAT_TEMPLATE_FILE}" ]]; then
+  MISSING_SAME_REPO+=("${CHAT_TEMPLATE_FILE}")
+fi
+
+if [[ -n "${CVEC_SPECS:-}" ]]; then
+  while IFS='|' read -r _r _rev _f; do
+    [[ -n "${_f:-}" ]] || continue
+    if [[ "${_r}" == "${MODEL_REPO}" && "${_rev:-${MODEL_REV}}" == "${MODEL_REV}" && ! -f "${DEST}/${_f}" ]]; then
+      MISSING_SAME_REPO+=("${_f}")
+    fi
+  done <<< "${CVEC_SPECS}"
+fi
+
+if [[ -n "${LORA_SPECS:-}" ]]; then
+  while IFS='|' read -r _r _rev _f; do
+    [[ -n "${_f:-}" ]] || continue
+    if [[ "${_r}" == "${MODEL_REPO}" && "${_rev:-${MODEL_REV}}" == "${MODEL_REV}" && ! -f "${DEST}/${_f}" ]]; then
+      MISSING_SAME_REPO+=("${_f}")
+    fi
+  done <<< "${LORA_SPECS}"
 fi
 
 if [[ ${#MISSING_SAME_REPO[@]} -gt 0 ]]; then
@@ -123,19 +150,91 @@ if [[ "${MODEL_PATH}" == *-00001-of-00002.gguf && -n "${NGRAM_PATH}" ]]; then
   fi
 fi
 
-DRAFT_ARG=()
-if [[ -n "${DRAFT_REPO:-}" && -n "${DRAFT_FILE:-}" ]]; then
-  DRAFT_DEST="${DEST}/draft"
-  mkdir -p "${DRAFT_DEST}"
-  if [[ ! -f "${DRAFT_DEST}/${DRAFT_FILE}" ]]; then
-    ts "Downloading draft model ${DRAFT_REPO}/${DRAFT_FILE}..."
-    hf_dl "${DRAFT_REPO}" "${DRAFT_REV:-main}" "${DRAFT_DEST}" "${DRAFT_FILE}"
+MMPROJ_PATH=""
+if [[ -n "${MMPROJ_REPO:-}" && -n "${MMPROJ_FILE:-}" ]]; then
+  if [[ "${MMPROJ_REPO}" == "${MODEL_REPO}" && "${MMPROJ_REV:-${MODEL_REV}}" == "${MODEL_REV}" ]]; then
+    MMPROJ_PATH="${DEST}/${MMPROJ_FILE}"
+  else
+    MMPROJ_DEST="${DEST}/addons/mmproj"
+    mkdir -p "${MMPROJ_DEST}"
+    if [[ ! -f "${MMPROJ_DEST}/${MMPROJ_FILE}" ]]; then
+      ts "Downloading mmproj ${MMPROJ_REPO}/${MMPROJ_FILE}..."
+      hf_dl "${MMPROJ_REPO}" "${MMPROJ_REV:-main}" "${MMPROJ_DEST}" "${MMPROJ_FILE}"
+    fi
+    MMPROJ_PATH="${MMPROJ_DEST}/${MMPROJ_FILE}"
   fi
-  DRAFT_ARG=(--model-draft "${DRAFT_DEST}/${DRAFT_FILE}" --draft-max 16)
+fi
+
+DRAFT_PATH=""
+if [[ -n "${DRAFT_REPO:-}" && -n "${DRAFT_FILE:-}" ]]; then
+  if [[ "${DRAFT_REPO}" == "${MODEL_REPO}" && "${DRAFT_REV:-${MODEL_REV}}" == "${MODEL_REV}" ]]; then
+    DRAFT_PATH="${DEST}/${DRAFT_FILE}"
+  else
+    DRAFT_DEST="${DEST}/addons/draft"
+    mkdir -p "${DRAFT_DEST}"
+    if [[ ! -f "${DRAFT_DEST}/${DRAFT_FILE}" ]]; then
+      ts "Downloading draft model ${DRAFT_REPO}/${DRAFT_FILE}..."
+      hf_dl "${DRAFT_REPO}" "${DRAFT_REV:-main}" "${DRAFT_DEST}" "${DRAFT_FILE}"
+    fi
+    DRAFT_PATH="${DRAFT_DEST}/${DRAFT_FILE}"
+  fi
+fi
+
+CHAT_TEMPLATE_PATH=""
+if [[ -n "${CHAT_TEMPLATE_REPO:-}" && -n "${CHAT_TEMPLATE_FILE:-}" ]]; then
+  if [[ "${CHAT_TEMPLATE_REPO}" == "${MODEL_REPO}" && "${CHAT_TEMPLATE_REV:-${MODEL_REV}}" == "${MODEL_REV}" ]]; then
+    CHAT_TEMPLATE_PATH="${DEST}/${CHAT_TEMPLATE_FILE}"
+  else
+    TPL_DEST="${DEST}/addons/chat_template"
+    mkdir -p "${TPL_DEST}"
+    if [[ ! -f "${TPL_DEST}/${CHAT_TEMPLATE_FILE}" ]]; then
+      ts "Downloading chat template ${CHAT_TEMPLATE_REPO}/${CHAT_TEMPLATE_FILE}..."
+      hf_dl "${CHAT_TEMPLATE_REPO}" "${CHAT_TEMPLATE_REV:-main}" "${TPL_DEST}" "${CHAT_TEMPLATE_FILE}"
+    fi
+    CHAT_TEMPLATE_PATH="${TPL_DEST}/${CHAT_TEMPLATE_FILE}"
+  fi
+fi
+
+CVEC_PATHS=()
+if [[ -n "${CVEC_SPECS:-}" ]]; then
+  while IFS='|' read -r _r _rev _f; do
+    [[ -n "${_r:-}" && -n "${_f:-}" ]] || continue
+    if [[ "${_r}" == "${MODEL_REPO}" && "${_rev:-${MODEL_REV}}" == "${MODEL_REV}" ]]; then
+      CVEC_PATHS+=("${DEST}/${_f}")
+    else
+      _cdest="${DEST}/addons/cvec"
+      mkdir -p "${_cdest}"
+      if [[ ! -f "${_cdest}/${_f}" ]]; then
+        ts "Downloading control vector ${_r}/${_f}..."
+        hf_dl "${_r}" "${_rev:-main}" "${_cdest}" "${_f}"
+      fi
+      CVEC_PATHS+=("${_cdest}/${_f}")
+    fi
+  done <<< "${CVEC_SPECS}"
+fi
+
+LORA_PATHS=()
+if [[ -n "${LORA_SPECS:-}" ]]; then
+  while IFS='|' read -r _r _rev _f; do
+    [[ -n "${_r:-}" && -n "${_f:-}" ]] || continue
+    if [[ "${_r}" == "${MODEL_REPO}" && "${_rev:-${MODEL_REV}}" == "${MODEL_REV}" ]]; then
+      LORA_PATHS+=("${DEST}/${_f}")
+    else
+      _ldest="${DEST}/addons/lora"
+      mkdir -p "${_ldest}"
+      if [[ ! -f "${_ldest}/${_f}" ]]; then
+        ts "Downloading LoRA adapter ${_r}/${_f}..."
+        hf_dl "${_r}" "${_rev:-main}" "${_ldest}" "${_f}"
+      fi
+      LORA_PATHS+=("${_ldest}/${_f}")
+    fi
+  done <<< "${LORA_SPECS}"
 fi
 
 # ---------- 3) Start llama-server ----------
 vm_stop_backends "${TUNNEL_PORT}"
+
+LLAMA_HELP="$("${SERVER_BIN}" --help 2>&1 || true)"
 
 CMD=(
   "${SERVER_BIN}"
@@ -155,12 +254,54 @@ elif [[ "${CPU_MOE:-none}" != "none" && "${CPU_MOE:-none}" != "" ]]; then
   CMD+=(--n-cpu-moe "${CPU_MOE}")
 fi
 
-if [[ "${USE_NO_MMAP:-0}" == "1" ]] && "${SERVER_BIN}" --help 2>&1 | grep -q -- '--no-mmap'; then
+if [[ "${USE_NO_MMAP:-0}" == "1" ]] && grep -q -- '--no-mmap' <<< "${LLAMA_HELP}"; then
   CMD+=(--no-mmap)
 fi
 
-if [[ ${#DRAFT_ARG[@]} -gt 0 ]]; then
-  CMD+=("${DRAFT_ARG[@]}")
+if [[ -n "${MMPROJ_PATH}" && -f "${MMPROJ_PATH}" ]]; then
+  CMD+=(--mmproj "${MMPROJ_PATH}")
+fi
+
+if [[ -n "${DRAFT_PATH}" && -f "${DRAFT_PATH}" ]]; then
+  CMD+=(--model-draft "${DRAFT_PATH}")
+fi
+
+if [[ -n "${SPEC_TYPE:-}" ]]; then
+  if grep -q -- '--spec-type' <<< "${LLAMA_HELP}"; then
+    CMD+=(--spec-type "${SPEC_TYPE}")
+  else
+    ts "WARN: llama-server (${LLAMA_CPP_TAG:-custom}) does not support --spec-type ${SPEC_TYPE}; skipping."
+  fi
+fi
+
+if [[ -n "${DRAFT_MAX:-}" && ( -n "${DRAFT_PATH}" || -n "${SPEC_TYPE:-}" ) ]]; then
+  if grep -q -- '--spec-draft-n-max' <<< "${LLAMA_HELP}"; then
+    CMD+=(--spec-draft-n-max "${DRAFT_MAX}")
+  elif grep -q -- '--draft-max' <<< "${LLAMA_HELP}"; then
+    CMD+=(--draft-max "${DRAFT_MAX}")
+  fi
+fi
+
+if [[ ${#CVEC_PATHS[@]} -gt 0 ]]; then
+  for cvec_p in "${CVEC_PATHS[@]}"; do
+    [[ -f "${cvec_p}" ]] || continue
+    if grep -q -- '--control-vector-scaled' <<< "${LLAMA_HELP}"; then
+      CMD+=(--control-vector-scaled "${cvec_p}:1.0")
+    elif grep -q -- '--control-vector' <<< "${LLAMA_HELP}"; then
+      CMD+=(--control-vector "${cvec_p}")
+    fi
+  done
+fi
+
+if [[ ${#LORA_PATHS[@]} -gt 0 ]]; then
+  for lora_p in "${LORA_PATHS[@]}"; do
+    [[ -f "${lora_p}" ]] || continue
+    CMD+=(--lora "${lora_p}")
+  done
+fi
+
+if [[ -n "${CHAT_TEMPLATE_PATH}" && -f "${CHAT_TEMPLATE_PATH}" ]]; then
+  CMD+=(--chat-template-file "${CHAT_TEMPLATE_PATH}")
 fi
 
 if [[ -n "${EXTRA_BACKEND_ARGS:-}" ]]; then
@@ -169,7 +310,7 @@ if [[ -n "${EXTRA_BACKEND_ARGS:-}" ]]; then
   CMD+=("${EXTRA_ARR[@]}")
 fi
 
-ts "Starting llama-server (NGL=${NGL}, CTX=${CTX_SIZE}, KV=${LLAMA_CTK}/${LLAMA_CTV}, CPU_MOE=${CPU_MOE:-none})..."
+ts "Starting llama-server (NGL=${NGL}, CTX=${CTX_SIZE}, KV=${LLAMA_CTK}/${LLAMA_CTV}, CPU_MOE=${CPU_MOE:-none}, SPEC=${SPEC_TYPE:-none}, MMPROJ=${MMPROJ_FILE:-none})..."
 CUDA_CACHE_MAXSIZE=4294967296 CUDA_CACHE_PATH=/content/.nv-compute-cache \
 LD_LIBRARY_PATH="${SERVER_LD_PATH}" \
 nohup "${CMD[@]}" < /dev/null > /content/backend.log 2>&1 &

@@ -431,7 +431,45 @@ def _build_remote_payload(
 
     if backend == "strata":
         em = extra_meta or {}
-        cvec_enabled = bool(em.get("default_cvec", cfg.strata_enable_cvec))
+        strata_addons = [a for a in (plan.selected_addons or []) if a.backend_hint in {"strata", "both"}]
+        addons_configured = bool(em.get("addons_configured")) or bool(plan.selected_addons)
+
+        dflash_addon = next((a for a in strata_addons if a.kind == "dflash" and a.file), None)
+        cvec_addon = next((a for a in strata_addons if a.kind == "cvec" and a.file), None)
+        profile_addon = next((a for a in strata_addons if a.kind == "expert_profile" and a.file), None)
+
+        aux_repo_default = str(em.get("strata_cvec_repo", "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF"))
+        if dflash_addon is not None:
+            draft_enabled = True
+            draft_repo = dflash_addon.repo
+            draft_rev = dflash_addon.rev or "main"
+            draft_file = dflash_addon.file
+        else:
+            draft_enabled = False if addons_configured else bool(cfg.strata_enable_draft)
+            draft_repo = aux_repo_default
+            draft_rev = "main"
+            draft_file = str(em.get("strata_draft_file", "dflash2-q4_0-sel4.pack"))
+
+        if cvec_addon is not None:
+            cvec_enabled = True
+            cvec_repo = cvec_addon.repo
+            cvec_rev = cvec_addon.rev or "main"
+            cvec_file = cvec_addon.file
+        else:
+            cvec_enabled = False if addons_configured else bool(em.get("default_cvec", cfg.strata_enable_cvec))
+            cvec_repo = aux_repo_default
+            cvec_rev = "main"
+            cvec_file = str(em.get("strata_cvec_file", "qwen4-35b-a3b-cvec-nht.gguf"))
+
+        if profile_addon is not None:
+            profile_repo = profile_addon.repo
+            profile_rev = profile_addon.rev or "main"
+            profile_file = profile_addon.file
+        else:
+            profile_repo = aux_repo_default
+            profile_rev = "main"
+            profile_file = str(em.get("strata_profile_file", "expert-profile-40x256.bin"))
+
         # `--ple-io ram` synchronously mlocks the entire n-gram/PLE table (~100s on Colab disk)
         # and disables Strata's expert-arena RAM fallback (`ple_ram_by_hand`).
         # Only allow `ram` when system RAM fits n-gram + expert arena (weights) + 8 GiB headroom
@@ -456,17 +494,24 @@ def _build_remote_payload(
                 "NGRAM_REPO": plan.ngram_repo or plan.repo,
                 "NGRAM_REV": plan.ngram_rev or "main",
                 "NGRAM_FILE": plan.ngram_file,
-                "STRATA_AUX_REPO": str(em.get("strata_cvec_repo", "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF")),
-                "STRATA_CVEC_FILE": str(em.get("strata_cvec_file", "qwen4-35b-a3b-cvec-nht.gguf")),
-                "STRATA_DRAFT_FILE": str(em.get("strata_draft_file", "dflash2-q4_0-sel4.pack")),
-                "STRATA_EXPERT_PROFILE_FILE": str(em.get("strata_profile_file", "expert-profile-40x256.bin")),
+                "STRATA_AUX_REPO": aux_repo_default,
+                "STRATA_CVEC_REPO": cvec_repo,
+                "STRATA_CVEC_REV": cvec_rev,
+                "STRATA_CVEC_FILE": cvec_file,
+                "STRATA_DRAFT_REPO": draft_repo,
+                "STRATA_DRAFT_REV": draft_rev,
+                "STRATA_DRAFT_FILE": draft_file,
+                "STRATA_PROFILE_REPO": profile_repo,
+                "STRATA_PROFILE_REV": profile_rev,
+                "STRATA_EXPERT_PROFILE_FILE": profile_file,
                 "STRATA_ENABLE_CVEC": "1" if cvec_enabled else "0",
-                "STRATA_ENABLE_DRAFT": "1" if cfg.strata_enable_draft else "0",
+                "STRATA_ENABLE_DRAFT": "1" if draft_enabled else "0",
             }
         )
         return "strata.sh", common_env
 
     # Default: llama.cpp
+    em = extra_meta or {}
     ctk, ctv = _kv_to_llama(kv_cache)
     is_non_cuda = (plan.gpu.upper() == "CPU") or GPU_INFO.get(plan.gpu.upper(), GPU_INFO["L4"]).is_tpu
     eff_ngl = 0 if is_non_cuda else cfg.ngl
@@ -481,11 +526,47 @@ def _build_remote_payload(
     elif moe_offload == "cpu":
         eff_cpu_moe = "all"
 
+    llama_addons = [a for a in (plan.selected_addons or []) if a.backend_hint in {"llama", "both"}]
+    mmproj_addon = next((a for a in llama_addons if a.kind == "mmproj" and a.file), None)
+    spec_addon = next((a for a in llama_addons if a.kind in {"dflash", "mtp", "eagle", "draft"}), None)
+    cvec_addons = [a for a in llama_addons if a.kind == "cvec" and a.file]
+    lora_addons = [a for a in llama_addons if a.kind == "lora" and a.file]
+    chat_tpl_addon = next((a for a in llama_addons if a.kind == "chat_template" and a.file), None)
+
     draft_repo, draft_rev, draft_file = "", "main", ""
-    if cfg.draft_model_url:
+    spec_type = str(em.get("spec_type", ""))
+    if spec_addon is not None:
+        spec_type = spec_addon.spec_type or spec_type
+        if not spec_addon.is_embedded and spec_addon.file:
+            draft_repo = spec_addon.repo
+            draft_rev = spec_addon.rev or "main"
+            draft_file = spec_addon.file
+    elif cfg.draft_model_url:
         dp = parse_hf_url(cfg.draft_model_url)
         if dp and dp[2]:
             draft_repo, draft_rev, draft_file = dp[0], dp[1], dp[2]
+
+    if spec_type == "draft-dflash":
+        draft_max = "7"
+    elif spec_type == "draft-mtp":
+        draft_max = "2"
+    elif spec_type.startswith("draft-eagle"):
+        draft_max = "8"
+    elif draft_file or spec_type:
+        draft_max = "16"
+    else:
+        draft_max = ""
+
+    mmproj_repo = mmproj_addon.repo if mmproj_addon else ""
+    mmproj_rev = (mmproj_addon.rev or "main") if mmproj_addon else "main"
+    mmproj_file = mmproj_addon.file if mmproj_addon else ""
+
+    cvec_specs = "\n".join(f"{a.repo}|{a.rev or 'main'}|{a.file}" for a in cvec_addons)
+    lora_specs = "\n".join(f"{a.repo}|{a.rev or 'main'}|{a.file}" for a in lora_addons)
+
+    chat_tpl_repo = chat_tpl_addon.repo if chat_tpl_addon else ""
+    chat_tpl_rev = (chat_tpl_addon.rev or "main") if chat_tpl_addon else "main"
+    chat_tpl_file = chat_tpl_addon.file if chat_tpl_addon else ""
 
     common_env.update(
         {
@@ -507,6 +588,16 @@ def _build_remote_payload(
             "DRAFT_REPO": draft_repo,
             "DRAFT_REV": draft_rev,
             "DRAFT_FILE": draft_file,
+            "SPEC_TYPE": spec_type,
+            "DRAFT_MAX": draft_max,
+            "MMPROJ_REPO": mmproj_repo,
+            "MMPROJ_REV": mmproj_rev,
+            "MMPROJ_FILE": mmproj_file,
+            "CVEC_SPECS": cvec_specs,
+            "LORA_SPECS": lora_specs,
+            "CHAT_TEMPLATE_REPO": chat_tpl_repo,
+            "CHAT_TEMPLATE_REV": chat_tpl_rev,
+            "CHAT_TEMPLATE_FILE": chat_tpl_file,
             "EXTRA_BACKEND_ARGS": cfg.extra_backend_args,
         }
     )

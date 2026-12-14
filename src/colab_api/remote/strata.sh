@@ -89,6 +89,13 @@ DEST="${LOCAL_MODEL_ROOT}/strata/${MODEL_SLUG}"
 PACK="${LOCAL_MODEL_ROOT}/packs/strata-${MODEL_SLUG}"
 mkdir -p "${DEST}"
 
+CVEC_REPO="${STRATA_CVEC_REPO:-${STRATA_AUX_REPO:-}}"
+CVEC_REV="${STRATA_CVEC_REV:-main}"
+DRAFT_REPO="${STRATA_DRAFT_REPO:-${STRATA_AUX_REPO:-}}"
+DRAFT_REV="${STRATA_DRAFT_REV:-main}"
+PROFILE_REPO="${STRATA_PROFILE_REPO:-${STRATA_AUX_REPO:-}}"
+PROFILE_REV="${STRATA_PROFILE_REV:-main}"
+
 SAME_REPO_DL=()
 for f in ${MODEL_FILES}; do
   [[ -f "${DEST}/${f}" ]] || SAME_REPO_DL+=("${f}")
@@ -96,13 +103,13 @@ done
 if [[ -n "${NGRAM_FILE:-}" && "${NGRAM_REPO:-}" == "${MODEL_REPO}" && ! -f "${DEST}/${NGRAM_FILE}" ]]; then
   SAME_REPO_DL+=("${NGRAM_FILE}")
 fi
-if [[ "${STRATA_ENABLE_CVEC}" == "1" && -n "${STRATA_CVEC_FILE:-}" && "${STRATA_AUX_REPO:-}" == "${MODEL_REPO}" && ! -f "${DEST}/${STRATA_CVEC_FILE}" ]]; then
+if [[ "${STRATA_ENABLE_CVEC}" == "1" && -n "${STRATA_CVEC_FILE:-}" && "${CVEC_REPO}" == "${MODEL_REPO}" && "${CVEC_REV}" == "${MODEL_REV}" && ! -f "${DEST}/${STRATA_CVEC_FILE}" ]]; then
   SAME_REPO_DL+=("${STRATA_CVEC_FILE}")
 fi
-if [[ "${STRATA_ENABLE_DRAFT}" == "1" && -n "${STRATA_DRAFT_FILE:-}" && "${STRATA_AUX_REPO:-}" == "${MODEL_REPO}" && ! -f "${DEST}/${STRATA_DRAFT_FILE}" ]]; then
+if [[ "${STRATA_ENABLE_DRAFT}" == "1" && -n "${STRATA_DRAFT_FILE:-}" && "${DRAFT_REPO}" == "${MODEL_REPO}" && "${DRAFT_REV}" == "${MODEL_REV}" && ! -f "${DEST}/${STRATA_DRAFT_FILE}" ]]; then
   SAME_REPO_DL+=("${STRATA_DRAFT_FILE}")
 fi
-if [[ -n "${STRATA_EXPERT_PROFILE_FILE:-}" && "${STRATA_AUX_REPO:-}" == "${MODEL_REPO}" && ! -f "${DEST}/${STRATA_EXPERT_PROFILE_FILE}" ]]; then
+if [[ -n "${STRATA_EXPERT_PROFILE_FILE:-}" && "${PROFILE_REPO}" == "${MODEL_REPO}" && "${PROFILE_REV}" == "${MODEL_REV}" && ! -f "${DEST}/${STRATA_EXPERT_PROFILE_FILE}" ]]; then
   SAME_REPO_DL+=("${STRATA_EXPERT_PROFILE_FILE}")
 fi
 
@@ -115,14 +122,14 @@ if [[ -n "${NGRAM_FILE:-}" && "${NGRAM_REPO:-}" != "${MODEL_REPO}" && ! -f "${DE
   hf_dl "${NGRAM_REPO}" "${NGRAM_REV}" "${DEST}" "${NGRAM_FILE}"
 fi
 
-AUX_DL=()
-if [[ -n "${STRATA_AUX_REPO:-}" && "${STRATA_AUX_REPO}" != "${MODEL_REPO}" ]]; then
-  [[ "${STRATA_ENABLE_CVEC}" == "1" && -n "${STRATA_CVEC_FILE:-}" && ! -f "${DEST}/${STRATA_CVEC_FILE}" ]] && AUX_DL+=("${STRATA_CVEC_FILE}")
-  [[ "${STRATA_ENABLE_DRAFT}" == "1" && -n "${STRATA_DRAFT_FILE:-}" && ! -f "${DEST}/${STRATA_DRAFT_FILE}" ]] && AUX_DL+=("${STRATA_DRAFT_FILE}")
-  [[ -n "${STRATA_EXPERT_PROFILE_FILE:-}" && ! -f "${DEST}/${STRATA_EXPERT_PROFILE_FILE}" ]] && AUX_DL+=("${STRATA_EXPERT_PROFILE_FILE}")
-  if [[ ${#AUX_DL[@]} -gt 0 ]]; then
-    hf_dl "${STRATA_AUX_REPO}" "main" "${DEST}" "${AUX_DL[@]}"
-  fi
+if [[ "${STRATA_ENABLE_CVEC}" == "1" && -n "${STRATA_CVEC_FILE:-}" && -n "${CVEC_REPO}" && ( "${CVEC_REPO}" != "${MODEL_REPO}" || "${CVEC_REV}" != "${MODEL_REV}" ) && ! -f "${DEST}/${STRATA_CVEC_FILE}" ]]; then
+  hf_dl "${CVEC_REPO}" "${CVEC_REV}" "${DEST}" "${STRATA_CVEC_FILE}"
+fi
+if [[ "${STRATA_ENABLE_DRAFT}" == "1" && -n "${STRATA_DRAFT_FILE:-}" && -n "${DRAFT_REPO}" && ( "${DRAFT_REPO}" != "${MODEL_REPO}" || "${DRAFT_REV}" != "${MODEL_REV}" ) && ! -f "${DEST}/${STRATA_DRAFT_FILE}" ]]; then
+  hf_dl "${DRAFT_REPO}" "${DRAFT_REV}" "${DEST}" "${STRATA_DRAFT_FILE}"
+fi
+if [[ -n "${STRATA_EXPERT_PROFILE_FILE:-}" && -n "${PROFILE_REPO}" && ( "${PROFILE_REPO}" != "${MODEL_REPO}" || "${PROFILE_REV}" != "${MODEL_REV}" ) && ! -f "${DEST}/${STRATA_EXPERT_PROFILE_FILE}" ]]; then
+  hf_dl "${PROFILE_REPO}" "${PROFILE_REV}" "${DEST}" "${STRATA_EXPERT_PROFILE_FILE}"
 fi
 
 SPLIT1="${DEST}/${FIRST_FILE}"

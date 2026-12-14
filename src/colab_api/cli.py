@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -64,8 +65,11 @@ from colab_api.models_store import (
 )
 from colab_api.preflight import (
     ModelPlan,
+    RepoAddon,
     analyze_model,
+    apply_selected_addons,
     detect_category,
+    detect_repo_addons,
     fetch_repo_info,
     list_quantizations,
     parse_hf_url,
@@ -358,6 +362,240 @@ def _prompt_tpu_kv_and_ctx(
     return new_kv, new_ctx
 
 
+_SPEC_KINDS = frozenset({"dflash", "mtp", "eagle", "draft"})
+_SPEC_PRIORITY = {"dflash": 0, "eagle": 1, "mtp": 2, "draft": 3}
+
+
+def _filter_addons_for_backend(addons: list[RepoAddon], backend: str) -> list[RepoAddon]:
+    return [a for a in addons if a.backend_hint in {"both", backend}]
+
+
+def _dedupe_selected_addons(selected: list[RepoAddon]) -> list[RepoAddon]:
+    """Ensure mutually exclusive addon slots (mmproj, single spec draft, chat_template, expert_profile) stay clean."""
+    out: list[RepoAddon] = []
+    seen_exact: set[tuple[str, str, str]] = set()
+    best_spec: RepoAddon | None = None
+    has_mmproj = False
+    has_template = False
+    has_profile = False
+
+    for addon in selected:
+        key = (addon.kind, addon.repo, addon.file)
+        if key in seen_exact:
+            continue
+        seen_exact.add(key)
+        if addon.kind in _SPEC_KINDS:
+            if best_spec is None or _SPEC_PRIORITY.get(addon.kind, 99) < _SPEC_PRIORITY.get(best_spec.kind, 99):
+                best_spec = addon
+            continue
+        if addon.kind == "mmproj":
+            if has_mmproj:
+                continue
+            has_mmproj = True
+        elif addon.kind == "chat_template":
+            if has_template:
+                continue
+            has_template = True
+        elif addon.kind == "expert_profile":
+            if has_profile:
+                continue
+            has_profile = True
+        out.append(addon)
+
+    if best_spec is not None:
+        out.insert(0, best_spec)
+    return out
+
+
+def _resolve_addon_selection(available: list[RepoAddon], raw: str) -> list[RepoAddon]:
+    """Parse 'all', 'none', 'auto', or comma-separated indices/kinds into deduplicated RepoAddons."""
+    text = raw.strip().lower()
+    if text in {"", "none", "no", "n", "0"}:
+        return []
+    if text in {"all", "yes", "y"}:
+        return _dedupe_selected_addons(available)
+    if text == "auto":
+        return _dedupe_selected_addons([a for a in available if a.default_enabled])
+
+    alias_map = {
+        "template": "chat_template",
+        "chat-template": "chat_template",
+        "chat_template": "chat_template",
+        "profile": "expert_profile",
+        "expert-profile": "expert_profile",
+        "expert_profile": "expert_profile",
+    }
+    picked: list[RepoAddon] = []
+    for tok in re.split(r"[\s,]+", raw.strip()):
+        t = tok.strip()
+        if not t:
+            continue
+        if t.isdigit():
+            idx = int(t)
+            if 1 <= idx <= len(available):
+                picked.append(available[idx - 1])
+            continue
+        kind_tok = alias_map.get(t.lower(), t.lower())
+        picked.extend(a for a in available if a.kind.lower() == kind_tok)
+    return _dedupe_selected_addons(picked)
+
+
+def _interactive_pick_addons(
+    plan: ModelPlan,
+    backend: str,
+    *,
+    preselected: list[RepoAddon] | None = None,
+) -> list[RepoAddon]:
+    compat = _filter_addons_for_backend(plan.available_addons, backend)
+    if not compat:
+        return []
+
+    table = Table(title=f"Detected Optional Addons in {plan.repo}", show_header=True, header_style="bold")
+    table.add_column("#", style="cyan", width=3)
+    table.add_column("Type", style="bold", no_wrap=True)
+    table.add_column("File / Feature")
+    table.add_column("Size", justify="right", no_wrap=True)
+    table.add_column("Description")
+
+    for idx, addon in enumerate(compat, start=1):
+        feat = "[italic]embedded in GGUF[/italic]" if addon.is_embedded else (addon.file or addon.label)
+        size_s = "-" if addon.is_embedded or addon.size_gib <= 0 else f"{addon.size_gib:.2f} GiB"
+        table.add_row(str(idx), addon.kind.upper(), feat, size_s, addon.description)
+    console.print()
+    console.print(table)
+
+    if preselected is not None:
+        default_keys = {(a.kind, a.file) for a in preselected}
+    else:
+        default_keys = {(a.kind, a.file) for a in compat if a.default_enabled}
+
+    if len(compat) == 1:
+        addon = compat[0]
+        default_yes = (addon.kind, addon.file) in default_keys
+        size_txt = f" ({addon.size_gib:.2f} GiB)" if (not addon.is_embedded and addon.size_gib > 0) else ""
+        if typer.confirm(f"Enable {addon.label}{size_txt}?", default=default_yes):
+            return [addon]
+        return []
+
+    default_indices = [
+        str(i) for i, a in enumerate(compat, start=1) if (a.kind, a.file) in default_keys
+    ]
+    default_str = ",".join(default_indices) if default_indices else "none"
+    raw = typer.prompt("Enable addons? (numbers like '1,2', 'all', or 'none')", default=default_str).strip()
+    chosen = _resolve_addon_selection(compat, raw)
+    spec_requested = [a for a in chosen if a.kind in _SPEC_KINDS]
+    if len(spec_requested) > 1:
+        console.print("[dim]Note: only one speculative decoding method can be active at once.[/dim]")
+    return chosen
+
+
+def _addon_from_cli_arg(
+    kind: str,
+    raw_ref: str,
+    *,
+    repo: str,
+    rev: str,
+    spec_type: str = "",
+    backend_hint: str = "llama",
+) -> RepoAddon:
+    parsed = parse_hf_url(raw_ref)
+    if parsed and parsed[2]:
+        a_repo, a_rev, a_file = parsed[0], parsed[1], parsed[2]
+    else:
+        a_repo, a_rev, a_file = repo, rev, raw_ref.strip().lstrip("/")
+    base = a_file.rsplit("/", 1)[-1] or kind
+    return RepoAddon(
+        kind=kind,
+        label=f"{kind.upper()} ({base})",
+        file=a_file,
+        repo=a_repo,
+        rev=a_rev,
+        backend_hint=backend_hint,
+        spec_type=spec_type,
+        default_enabled=True,
+    )
+
+
+def _build_explicit_cli_addons(
+    *,
+    repo: str,
+    rev: str,
+    mmproj: str = "",
+    draft: str = "",
+    spec_type: str = "",
+    lora: str = "",
+    cvec: str = "",
+) -> list[RepoAddon]:
+    out: list[RepoAddon] = []
+    if mmproj.strip():
+        out.append(_addon_from_cli_arg("mmproj", mmproj.strip(), repo=repo, rev=rev))
+    if draft.strip():
+        low = draft.lower()
+        kind = "dflash" if "dflash" in low else ("eagle" if "eagle" in low else ("mtp" if "mtp" in low else "draft"))
+        eff_spec = spec_type.strip() or {
+            "dflash": "draft-dflash",
+            "eagle": "draft-eagle3" if "eagle3" in low else "draft-eagle",
+            "mtp": "draft-mtp",
+            "draft": "draft-simple",
+        }[kind]
+        out.append(_addon_from_cli_arg(kind, draft.strip(), repo=repo, rev=rev, spec_type=eff_spec))
+    elif spec_type.strip():
+        st = spec_type.strip()
+        kind = "mtp" if "mtp" in st else ("dflash" if "dflash" in st else ("eagle" if "eagle" in st else "draft"))
+        out.append(
+            RepoAddon(
+                kind=kind,
+                label=f"Speculative ({st})",
+                file="",
+                repo=repo,
+                rev=rev,
+                backend_hint="llama",
+                spec_type=st,
+                default_enabled=True,
+                is_embedded=True,
+            )
+        )
+    if lora.strip():
+        for item in lora.split(","):
+            if item.strip():
+                out.append(_addon_from_cli_arg("lora", item.strip(), repo=repo, rev=rev))
+    if cvec.strip():
+        for item in cvec.split(","):
+            if item.strip():
+                out.append(_addon_from_cli_arg("cvec", item.strip(), repo=repo, rev=rev, backend_hint="both"))
+    return out
+
+
+def _serialize_addons(addons: list[RepoAddon]) -> list[dict[str, Any]]:
+    return [asdict(a) for a in addons]
+
+
+def _deserialize_addons(raw_items: Any) -> list[RepoAddon]:
+    if not isinstance(raw_items, list):
+        return []
+    out: list[RepoAddon] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or not item.get("kind"):
+            continue
+        out.append(
+            RepoAddon(
+                kind=str(item["kind"]),
+                label=str(item.get("label") or item["kind"]),
+                file=str(item.get("file") or ""),
+                repo=str(item.get("repo") or ""),
+                rev=str(item.get("rev") or "main"),
+                size_gib=float(item.get("size_gib") or 0.0),
+                backend_hint=str(item.get("backend_hint") or "both"),
+                spec_type=str(item.get("spec_type") or ""),
+                description=str(item.get("description") or ""),
+                default_enabled=bool(item.get("default_enabled", False)),
+                is_embedded=bool(item.get("is_embedded", False)),
+                meta=dict(item.get("meta") or {}),
+            )
+        )
+    return out
+
+
 def _print_runtime_plan_panel(
     *,
     plan: ModelPlan,
@@ -412,6 +650,13 @@ def _print_runtime_plan_panel(
             f"[bold]Media:[/bold]       USE_CPU_OFFLOAD={remote_env['USE_CPU_OFFLOAD']} | "
             f"VAE_TILING={'1' if plan.use_vae_tiling else '0'}"
         )
+    if plan.selected_addons:
+        parts = []
+        for a in plan.selected_addons:
+            target_txt = "embedded" if a.is_embedded else (a.file.rsplit("/", 1)[-1] or a.label)
+            spec_txt = f" [{a.spec_type}]" if a.spec_type else ""
+            parts.append(f"{a.kind}:{target_txt}{spec_txt}")
+        lines.append(f"[bold]Addons:[/bold]      {', '.join(parts)}")
     console.print(Panel("\n".join(lines), title=title, border_style="cyan"))
 
 
@@ -648,6 +893,9 @@ def _prompt_fallback_gpu_and_reconfigure(
                     else cfg.served_model_name
                 )
                 new_backend = resolve_effective_backend(cfg_preview, new_plan)
+                if current_plan.selected_addons:
+                    re_addons = _dedupe_selected_addons(_filter_addons_for_backend(current_plan.selected_addons, new_backend))
+                    new_plan = apply_selected_addons(new_plan, re_addons, ctx_size=new_ctx, kv_cache=new_kv)
                 _print_reconfig_summary(
                     old_gpu=alloc_err.gpu,
                     old_high_mem=alloc_err.high_mem,
@@ -778,6 +1026,9 @@ def _prompt_fallback_gpu_and_reconfigure(
                     new_alias = cur_alias
 
                 new_backend = resolve_effective_backend(cfg_preview, new_plan)
+                if current_plan.selected_addons:
+                    re_addons = _dedupe_selected_addons(_filter_addons_for_backend(current_plan.selected_addons, new_backend))
+                    new_plan = apply_selected_addons(new_plan, re_addons, ctx_size=new_ctx, kv_cache=new_kv)
                 _print_reconfig_summary(
                     old_gpu=alloc_err.gpu,
                     old_high_mem=alloc_err.high_mem,
@@ -909,6 +1160,12 @@ def _run_start_flow(
     backend: str | None = None,
     model_type: str = "auto",
     ngram: str = "",
+    addons: str = "auto",
+    mmproj: str = "",
+    draft: str = "",
+    spec_type: str = "",
+    lora: str = "",
+    cvec: str = "",
     ctx: int | None = None,
     kv: str | None = None,
     schema: str | None = None,
@@ -1043,6 +1300,54 @@ def _run_start_flow(
     if backend_notice2:
         console.print(f"[cyan]==>[/cyan] {backend_notice2}")
 
+    extra_meta: dict[str, Any] = dict(matched_entry.extra) if matched_entry and matched_entry.extra else {}
+    eff_backend_now = resolve_effective_backend(cfg, plan)
+    selected_addons: list[RepoAddon] = []
+
+    if plan.category == "llm":
+        compat_addons = _filter_addons_for_backend(plan.available_addons, eff_backend_now)
+        saved_addons = _deserialize_addons(extra_meta.get("selected_addons"))
+        explicit_cli_addons = _build_explicit_cli_addons(
+            repo=plan.repo,
+            rev=plan.rev,
+            mmproj=mmproj,
+            draft=draft,
+            spec_type=spec_type,
+            lora=lora,
+            cvec=cvec,
+        )
+        if addons.strip().lower() != "auto":
+            selected_addons = _resolve_addon_selection(compat_addons, addons)
+            extra_meta["addons_configured"] = True
+        elif saved_addons:
+            selected_addons = _dedupe_selected_addons(_filter_addons_for_backend(saved_addons, eff_backend_now))
+            extra_meta["addons_configured"] = True
+        elif interactive and compat_addons:
+            preselected = [
+                a
+                for a in compat_addons
+                if a.default_enabled or (a.kind == "cvec" and bool(extra_meta.get("default_cvec")))
+            ]
+            selected_addons = _interactive_pick_addons(plan, eff_backend_now, preselected=preselected)
+            extra_meta["addons_configured"] = True
+        else:
+            selected_addons = _dedupe_selected_addons(
+                [
+                    a
+                    for a in compat_addons
+                    if a.default_enabled or (a.kind == "cvec" and bool(extra_meta.get("default_cvec")))
+                ]
+            )
+            if compat_addons:
+                extra_meta["addons_configured"] = True
+
+        if explicit_cli_addons:
+            selected_addons = _dedupe_selected_addons(explicit_cli_addons + selected_addons)
+            extra_meta["addons_configured"] = True
+
+        if selected_addons:
+            plan = apply_selected_addons(plan, selected_addons, ctx_size=eff_ctx, kv_cache=eff_kv)
+
     # Interactive LLM KV Cache + Context + Agent/Schema prompts
     eff_schema = schema or cfg.api_schema or "openai-chat"
     eff_launch = launch
@@ -1132,6 +1437,8 @@ def _run_start_flow(
                     explicit_type=eff_type,
                     preferred_file=preferred_file or plan.first_file,
                 )
+                if selected_addons:
+                    plan = apply_selected_addons(plan, selected_addons, ctx_size=eff_ctx, kv_cache=eff_kv)
 
         if eff_launch is None:
             console.print("\n[bold]Launch a coding agent automatically once ready?[/bold]")
@@ -1165,6 +1472,7 @@ def _run_start_flow(
     served_alias = alias or (default_id if cfg.served_model_name == "auto" else cfg.served_model_name)
 
     # Save model prompt (with default = model ID if user presses Enter)
+    save_extra = {"selected_addons": _serialize_addons(plan.selected_addons)} if plan.selected_addons else {}
     if save_name:
         saved_entry = ModelEntry(
             name=sanitize_model_id(save_name),
@@ -1176,6 +1484,7 @@ def _run_start_flow(
             gpu=cfg.gpu,
             llm_url=eff_llm_url,
             vae_url=eff_vae_url,
+            extra=save_extra,
         )
         upsert_saved_model(saved_entry)
         console.print(f"[green]✓ Saved model as '{saved_entry.name}'[/green]")
@@ -1192,11 +1501,13 @@ def _run_start_flow(
                 gpu=cfg.gpu,
                 llm_url=eff_llm_url,
                 vae_url=eff_vae_url,
+                extra=save_extra,
             )
             upsert_saved_model(saved_entry)
             console.print(f"[green]✓ Saved model as '{saved_entry.name}'[/green]")
 
-    extra_meta = matched_entry.extra if matched_entry else None
+    if not extra_meta and matched_entry:
+        extra_meta = dict(matched_entry.extra)
     if interactive:
         _print_runtime_plan_panel(
             plan=plan,
@@ -1299,6 +1610,12 @@ def start(
     backend: str | None = typer.Option(None, "--backend", "-b", help="Backend: auto, llama, strata, tpu."),
     model_type: str = typer.Option("auto", "--type", "-t", help="Model type: auto, llm, image, music, video."),
     ngram: str = typer.Option("", "--ngram", help="Override N-Gram table Hugging Face URL."),
+    addons: str = typer.Option("auto", "--addons", help="Repo addons: auto, all, none, or comma-separated types (e.g. dflash,mtp,mmproj,lora,cvec)."),
+    mmproj: str = typer.Option("", "--mmproj", help="Explicit multimodal projector (mmproj) HF URL or repo file path."),
+    draft: str = typer.Option("", "--draft", help="Explicit draft/DFlash/EAGLE HF URL or repo file path."),
+    spec_type: str = typer.Option("", "--spec-type", help="Explicit llama.cpp speculative decoding type (e.g. draft-mtp, draft-dflash, draft-eagle3, draft-simple, ngram-mod)."),
+    lora: str = typer.Option("", "--lora", help="Explicit LoRA adapter HF URL or repo file path."),
+    cvec: str = typer.Option("", "--cvec", help="Explicit Control Vector (cvec) HF URL or repo file path."),
     ctx: int | None = typer.Option(None, "--ctx", "-c", help="Context length for LLM."),
     kv: str | None = typer.Option(None, "--kv", help="KV cache quantization: q8_0, k8v4, q4_0, f16."),
     schema: str | None = typer.Option(None, "--schema", help="Primary API schema: openai-chat, anthropic, openai-responses."),
@@ -1320,6 +1637,12 @@ def start(
         backend=backend,
         model_type=model_type,
         ngram=ngram,
+        addons=addons,
+        mmproj=mmproj,
+        draft=draft,
+        spec_type=spec_type,
+        lora=lora,
+        cvec=cvec,
         ctx=ctx,
         kv=kv,
         schema=schema,
@@ -1531,6 +1854,20 @@ def models_inspect_cmd(
         console.print(f"Weights: {plan.weights_gib:.1f} GiB | Needed VRAM: ~{plan.needed_vram_gib:.1f} GiB | Fits {target_gpu}: {'Yes' if plan.fits_vram else 'No'}")
         for w in plan.warnings:
             console.print(f"[yellow]Warning:[/yellow] {w}")
+
+    detected_addons = detect_repo_addons(info)
+    if detected_addons:
+        addon_table = Table(title=f"Detected Optional Addons in {repo}", show_header=True, header_style="bold")
+        addon_table.add_column("Type", style="cyan", no_wrap=True)
+        addon_table.add_column("Backend", no_wrap=True)
+        addon_table.add_column("File / Feature")
+        addon_table.add_column("Size", justify="right", no_wrap=True)
+        addon_table.add_column("Description")
+        for a in detected_addons:
+            feat = "[italic]embedded in GGUF[/italic]" if a.is_embedded else (a.file or a.label)
+            size_s = "-" if a.is_embedded or a.size_gib <= 0 else f"{a.size_gib:.2f} GiB"
+            addon_table.add_row(a.kind.upper(), a.backend_hint, feat, size_s, a.description)
+        console.print(addon_table)
 
 
 def _fmt_duration(seconds: float) -> str:

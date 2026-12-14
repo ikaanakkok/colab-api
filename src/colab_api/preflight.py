@@ -110,6 +110,22 @@ class RepoInfo:
 
 
 @dataclass
+class RepoAddon:
+    kind: str  # "dflash" | "mtp" | "eagle" | "draft" | "mmproj" | "cvec" | "lora" | "expert_profile" | "chat_template"
+    label: str
+    file: str  # Relative path in repo ("" for embedded GGUF features like native MTP)
+    repo: str
+    rev: str = "main"
+    size_gib: float = 0.0
+    backend_hint: str = "both"  # "llama" | "strata" | "both"
+    spec_type: str = ""  # "draft-dflash" | "draft-mtp" | "draft-eagle3" | "draft-simple" | "dflash2" | ""
+    description: str = ""
+    default_enabled: bool = False
+    is_embedded: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class QuantOption:
     name: str
     first_file: str
@@ -173,6 +189,8 @@ class ModelPlan:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+    available_addons: list[RepoAddon] = field(default_factory=list)
+    selected_addons: list[RepoAddon] = field(default_factory=list)
 
 
 def parse_hf_url(raw: str) -> tuple[str, str, str | None] | None:
@@ -430,16 +448,386 @@ def pick_ngram_16bit(
     return repo, rev, chosen, files[chosen], notes
 
 
-# ------------------------------------------------------------------ Quantization Discovery
+# ------------------------------------------------------------------ Addon & Quantization Discovery
+
+_QUANT_TOKEN_RE = re.compile(r"((?:UD-)?(?:IQ\d+_[A-Za-z0-9]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|FP16))$", re.IGNORECASE)
+_QUANT_SEGMENT_RE = re.compile(r"((?:UD-)?(?:IQ\d+_[A-Za-z0-9]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|FP16))", re.IGNORECASE)
+
+_SIDECAR_DIR_MAP: dict[str, str] = {
+    "dflash": "dflash",
+    "dflash2": "dflash",
+    "mtp": "mtp",
+    "eagle": "eagle",
+    "eagle3": "eagle",
+    "draft": "draft",
+    "drafts": "draft",
+    "speculative": "draft",
+    "mmproj": "mmproj",
+    "vision": "mmproj",
+    "projector": "mmproj",
+    "cvec": "cvec",
+    "control-vector": "cvec",
+    "control-vectors": "cvec",
+    "control_vector": "cvec",
+    "control_vectors": "cvec",
+    "lora": "lora",
+    "loras": "lora",
+    "adapter": "lora",
+    "adapters": "lora",
+    "ngram": "ngram",
+    "ngrams": "ngram",
+    "imatrix": "imatrix",
+}
+
+_ADDON_SORT_ORDER = {
+    "dflash": 0,
+    "mtp": 1,
+    "eagle": 2,
+    "draft": 3,
+    "mmproj": 4,
+    "cvec": 5,
+    "lora": 6,
+    "expert_profile": 7,
+    "chat_template": 8,
+}
+
+_VRAM_ADDON_KINDS = frozenset({"mmproj", "dflash", "eagle", "draft", "mtp"})
+
+
+def _classify_sidecar_file(path: str) -> str | None:
+    """Classify companion/sidecar files across flat or nested Hugging Face repo hierarchies."""
+    low = path.strip("/").lower()
+    if not low:
+        return None
+    parts = low.split("/")
+    dirs = parts[:-1]
+    base = parts[-1]
+
+    if base.endswith(".pack") and "dflash" in low:
+        return "dflash"
+    if base.endswith(".bin") and ("expert-profile" in low or "expert_profile" in low):
+        return "expert_profile"
+    if base.endswith((".jinja", ".j2")):
+        return "chat_template"
+
+    if not base.endswith(".gguf"):
+        return None
+
+    for seg in dirs:
+        if seg in _SIDECAR_DIR_MAP:
+            return _SIDECAR_DIR_MAP[seg]
+
+    if "mmproj" in base:
+        return "mmproj"
+    if "ngram" in base:
+        return "ngram"
+    if "imatrix" in base:
+        return "imatrix"
+    if "vocab" in base:
+        return "vocab"
+
+    stem = base[:-5]
+    if re.search(r"(?:^|[-_.])(cvec|control[-_]vector[s]?)(?:[-_.]|$)", stem):
+        return "cvec"
+    if re.search(r"(?:^|[-_.])dflash2?(?:[-_.]|$)", stem):
+        return "dflash"
+    if re.search(r"(?:^|[-_.])eagle3?(?:[-_.]|$)", stem):
+        return "eagle"
+    if re.search(r"(?:^|[-_.])lora(?:[-_.]|$)", stem):
+        return "lora"
+    if base.startswith(("mtp-", "mtp_")) or re.search(r"[-_]mtp(?:[-_.]head)?\.gguf$", base):
+        return "mtp"
+    if base.startswith(("draft-", "draft_")) or re.search(r"[-_]draft(?:[-_.]|$)", stem):
+        return "draft"
+    return None
+
+
+def _has_embedded_mtp(
+    repo_info: RepoInfo,
+    meta: dict[str, Any] | None = None,
+    selected_files: list[str] | None = None,
+) -> bool:
+    if meta:
+        for k, v in meta.items():
+            kl = str(k).lower()
+            if kl.endswith(".nextn_predict_layers") and isinstance(v, (int, float)) and v > 0:
+                return True
+            if (".mtp." in kl or kl.endswith(".mtp_layers") or kl == "mtp_layers") and v:
+                return True
+    haystacks = [repo_info.repo, *repo_info.tags, *(selected_files or [])]
+    for item in haystacks:
+        if re.search(r"(?<![a-z0-9])mtp(?![a-z0-9])", str(item), re.IGNORECASE):
+            return True
+    return False
+
+
+def detect_repo_addons(
+    repo_info: RepoInfo,
+    *,
+    meta: dict[str, Any] | None = None,
+    selected_files: list[str] | None = None,
+) -> list[RepoAddon]:
+    """Detect optional speculative/multimodal/adapter addons in a HF repo (at any directory depth)."""
+    selected_set = set(selected_files or [])
+    addons: list[RepoAddon] = []
+
+    for path in sorted(repo_info.files):
+        if path in selected_set:
+            continue
+        kind = _classify_sidecar_file(path)
+        if not kind or kind in {"ngram", "imatrix", "vocab"}:
+            continue
+
+        size_gib = (repo_info.files.get(path, 0) or 0) / GIB
+        base = path.rsplit("/", 1)[-1]
+        low = path.lower()
+
+        if kind == "dflash":
+            if base.lower().endswith(".pack"):
+                addons.append(
+                    RepoAddon(
+                        kind="dflash",
+                        label=f"DFlash2 Draft ({base})",
+                        file=path,
+                        repo=repo_info.repo,
+                        rev=repo_info.rev,
+                        size_gib=size_gib,
+                        backend_hint="strata",
+                        spec_type="dflash2",
+                        description="Block-diffusion draft model for Strata speculative decoding",
+                        default_enabled=True,
+                    )
+                )
+            else:
+                addons.append(
+                    RepoAddon(
+                        kind="dflash",
+                        label=f"DFlash Draft ({base})",
+                        file=path,
+                        repo=repo_info.repo,
+                        rev=repo_info.rev,
+                        size_gib=size_gib,
+                        backend_hint="llama",
+                        spec_type="draft-dflash",
+                        description="Block-diffusion draft model for llama.cpp (--spec-type draft-dflash)",
+                        default_enabled=False,
+                    )
+                )
+        elif kind == "mtp":
+            addons.append(
+                RepoAddon(
+                    kind="mtp",
+                    label=f"MTP Draft ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type="draft-mtp",
+                    description="Multi-Token Prediction sidecar draft head (--spec-type draft-mtp)",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "eagle":
+            spec = "draft-eagle3" if "eagle3" in low else "draft-eagle"
+            addons.append(
+                RepoAddon(
+                    kind="eagle",
+                    label=f"EAGLE Draft ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type=spec,
+                    description=f"EAGLE speculative decoding draft model (--spec-type {spec})",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "draft":
+            addons.append(
+                RepoAddon(
+                    kind="draft",
+                    label=f"Draft Model ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type="draft-simple",
+                    description="Standalone draft model for speculative decoding (-md)",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "mmproj":
+            addons.append(
+                RepoAddon(
+                    kind="mmproj",
+                    label=f"Multimodal Projector ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type="",
+                    description="Multimodal vision/audio projector (--mmproj)",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "cvec":
+            addons.append(
+                RepoAddon(
+                    kind="cvec",
+                    label=f"Control Vector ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="both",
+                    spec_type="",
+                    description="Control vector for behavior steering (--control-vector-scaled)",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "lora":
+            addons.append(
+                RepoAddon(
+                    kind="lora",
+                    label=f"LoRA Adapter ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type="",
+                    description="LoRA adapter weights (--lora)",
+                    default_enabled=False,
+                )
+            )
+        elif kind == "expert_profile":
+            addons.append(
+                RepoAddon(
+                    kind="expert_profile",
+                    label=f"MoE Expert Profile ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="strata",
+                    spec_type="",
+                    description="Precomputed MoE expert routing profile for Strata",
+                    default_enabled=True,
+                )
+            )
+        elif kind == "chat_template":
+            addons.append(
+                RepoAddon(
+                    kind="chat_template",
+                    label=f"Chat Template ({base})",
+                    file=path,
+                    repo=repo_info.repo,
+                    rev=repo_info.rev,
+                    size_gib=size_gib,
+                    backend_hint="llama",
+                    spec_type="",
+                    description="Custom Jinja chat template (--chat-template-file)",
+                    default_enabled=False,
+                )
+            )
+
+    has_file_mtp = any(a.kind == "mtp" for a in addons)
+    meta_has_mtp = False
+    if meta:
+        for k, v in meta.items():
+            kl = str(k).lower()
+            if (kl.endswith(".nextn_predict_layers") and isinstance(v, (int, float)) and v > 0) or (
+                (".mtp." in kl or kl.endswith(".mtp_layers") or kl == "mtp_layers") and v
+            ):
+                meta_has_mtp = True
+                break
+
+    if meta_has_mtp or (not has_file_mtp and _has_embedded_mtp(repo_info, meta=meta, selected_files=selected_files)):
+        addons.append(
+            RepoAddon(
+                kind="mtp",
+                label="MTP (Built-in Multi-Token Prediction)",
+                file="",
+                repo=repo_info.repo,
+                rev=repo_info.rev,
+                size_gib=0.0,
+                backend_hint="llama",
+                spec_type="draft-mtp",
+                description="Enable native MTP speculative decoding heads in GGUF (--spec-type draft-mtp)",
+                default_enabled=False,
+                is_embedded=True,
+            )
+        )
+
+    def _addon_sort_key(a: RepoAddon) -> tuple[int, int, str]:
+        rank = _ADDON_SORT_ORDER.get(a.kind, 99)
+        prec = -_ngram_precision_rank(a.file)[0] if a.kind == "mmproj" else 0
+        return (rank, prec, a.file or a.label)
+
+    addons.sort(key=_addon_sort_key)
+    return addons
+
+
+def apply_selected_addons(
+    plan: ModelPlan,
+    addons: list[RepoAddon],
+    *,
+    ctx_size: int = 65536,
+    kv_cache: str = "q8_0",
+) -> ModelPlan:
+    """Attach selected addons to *plan* and adjust VRAM / max-context estimates."""
+    plan.selected_addons = list(addons)
+    if "_base_needed_vram_gib" not in plan.meta:
+        plan.meta["_base_needed_vram_gib"] = plan.needed_vram_gib
+
+    base_needed = float(plan.meta["_base_needed_vram_gib"])
+    extra_vram_gib = sum(
+        a.size_gib
+        for a in addons
+        if not a.is_embedded and a.kind in _VRAM_ADDON_KINDS and a.size_gib > 0
+    )
+
+    plan.needed_vram_gib = base_needed + extra_vram_gib
+    if plan.vram_gib > 0:
+        plan.fits_vram = plan.needed_vram_gib <= plan.vram_gib
+        plan.use_cpu_offload = not plan.fits_vram
+
+    if plan.meta and any(
+        not str(k).startswith("_") and str(k) not in {"general.architecture", "general.name"}
+        for k in plan.meta
+    ):
+        eff_weights = plan.weights_gib + extra_vram_gib
+        for kv_opt in ("q8_0", "k8v4", "q4_0", "f16"):
+            bpt, _ = kv_bytes_per_token(plan.meta, kv_opt, ctx_size=ctx_size)
+            if bpt:
+                plan.max_ctx_map[kv_opt] = max_context_for_kv(
+                    plan.meta,
+                    eff_weights,
+                    plan.vram_gib,
+                    kv_opt,
+                    train_ctx=plan.train_ctx,
+                )
+    return plan
+
 
 def _extract_quant_label(filename: str) -> str:
     base = filename.rsplit("/", 1)[-1]
     base = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", base)
     base = re.sub(r"\.gguf$", "", base)
     # Match trailing quant pattern like Q4_K_M, IQ3_S, BF16, Q8_0, UD-Q4_K_XL
-    m = re.search(r"((?:UD-)?(?:IQ\d+_[A-Za-z0-9]+|Q\d+_[A-Za-z0-9_]+|BF16|F16|FP16))$", base, re.IGNORECASE)
+    m = _QUANT_TOKEN_RE.search(base)
     if m:
         return m.group(1)
+    if "/" in filename:
+        parent_parts = filename.split("/")[:-1]
+        for seg in reversed(parent_parts):
+            m_dir = _QUANT_TOKEN_RE.search(seg) or _QUANT_SEGMENT_RE.search(seg)
+            if m_dir:
+                return m_dir.group(1)
     return base
 
 
@@ -457,14 +845,14 @@ def list_quantizations(
     vram = spec.vram_for(high_mem)
     ram = spec.ram_for(high_mem)
 
-    candidates = sorted(
-        n
-        for n in files
-        if n.lower().endswith(".gguf")
-        and "mmproj" not in n.lower()
-        and "ngram" not in n.lower()
-        and "cvec" not in n.lower()
-    )
+    all_ggufs = sorted(n for n in files if n.lower().endswith(".gguf"))
+    candidates = [n for n in all_ggufs if _classify_sidecar_file(n) is None]
+    if not candidates and all_ggufs:
+        candidates = [
+            n
+            for n in all_ggufs
+            if _classify_sidecar_file(n) not in {"mmproj", "ngram", "imatrix", "cvec", "vocab"}
+        ]
     groups: dict[str, list[str]] = {}
     for name in candidates:
         m = SPLIT_RE.match(name)
@@ -1180,6 +1568,11 @@ def _analyze_llm_gguf(
     if train_ctx and ctx_size > train_ctx:
         warnings.append(f"Requested CTX={ctx_size} exceeds model training context ({train_ctx}).")
 
+    available_addons = detect_repo_addons(repo_info, meta=meta, selected_files=selected_quant.files)
+    if available_addons:
+        kinds_summary = ", ".join(dict.fromkeys(a.kind for a in available_addons))
+        infos.append(f"Detected optional repo addons: {kinds_summary}")
+
     engine = "strata" if arch.lower().startswith("qwen4") and spec_name in {"L4", "A100", "G4", "H100"} else "llama"
     return ModelPlan(
         category="llm",
@@ -1221,6 +1614,7 @@ def _analyze_llm_gguf(
         warnings=warnings,
         errors=errors,
         meta=meta,
+        available_addons=available_addons,
     )
 
 
