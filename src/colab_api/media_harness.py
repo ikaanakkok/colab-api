@@ -227,11 +227,11 @@ def default_output_dir() -> Path:
     env_dir = os.environ.get("COLAB_API_OUTPUT_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
-    return Path.cwd() / "outputs"
+    return Path(__file__).resolve().parent / "web" / "outputs"
 
 
 class OutputStore:
-    """Portable `./outputs/` media archive backed by an atomic `manifest.json`."""
+    """Media archive backed by an atomic `manifest.json` (defaults to `colab_api/web/outputs/`)."""
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = (root or default_output_dir()).resolve()

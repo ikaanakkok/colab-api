@@ -7,13 +7,16 @@ import json
 import time
 from pathlib import Path
 
+from unittest.mock import patch
+
 import httpx
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
+from colab_api import cli as cli_mod
 from colab_api.cli import app as cli_app
-from colab_api.media_harness import OutputStore
-from colab_api.studio import create_studio_app
+from colab_api.media_harness import OutputStore, default_output_dir
+from colab_api.studio import WEB_DIR, _resolve_static_asset, create_studio_app
 
 
 def _make_mock_transport():
@@ -183,3 +186,34 @@ def test_cli_studio_ui_and_gen_commands(tmp_path):
     assert res.exit_code == 0
     assert item.id in res.stdout
     assert "cli gallery test" in res.stdout
+
+
+def test_default_output_dir_uses_web_outputs_and_launch_studio(monkeypatch, tmp_path):
+    monkeypatch.delenv("COLAB_API_OUTPUT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    expected = (WEB_DIR / "outputs").resolve()
+    assert default_output_dir().resolve() == expected
+
+    captured: dict[str, Path] = {}
+
+    def fake_run_studio(**kwargs):
+        captured["output_dir"] = kwargs["output_dir"]
+
+    with (
+        patch.object(cli_mod, "check_port_free", return_value=True),
+        patch.object(cli_mod, "run_studio", side_effect=fake_run_studio),
+    ):
+        cli_mod._launch_studio("127.0.0.1", 8080, None, None, False)
+
+    assert captured["output_dir"] == expected
+
+    custom_dir = tmp_path / "custom-outputs"
+    monkeypatch.setenv("COLAB_API_OUTPUT_DIR", str(custom_dir))
+    assert default_output_dir() == custom_dir
+
+    # Static asset resolver must never serve files under web/outputs/
+    fake_output = tmp_path / "web" / "outputs" / "manifest.json"
+    fake_output.parent.mkdir(parents=True)
+    fake_output.write_text("{}", encoding="utf-8")
+    with patch("colab_api.studio.WEB_DIR", tmp_path / "web"):
+        assert _resolve_static_asset("outputs/manifest.json") is None

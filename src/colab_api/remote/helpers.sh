@@ -105,6 +105,7 @@ vm_stop_backends() {
   pkill -f '[c]olab_media_server' || true
   pkill -f '/content/ComfyUI/[m]ain.py' || true
   pkill -f '[s]d-server' || true
+  rm -f /content/strata-engine.log
   local port_free=false _w
   for _w in $(seq 1 40); do
     if python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', ${port}))" 2>/dev/null; then
@@ -128,7 +129,7 @@ vm_stop_backends() {
 
 vm_wait_ready() {
   local port="$1" need_gib="${2:-}" health_path="${3:-/v1/models}"
-  local t0 now i raw used total target prev=0 prevt dt rate
+  local t0 now i raw used total target prev=0 prevt dt rate last_blog="" last_elog="" blog elog
   t0=$(date +%s); prevt=$t0
   for i in $(seq 1 300); do
     if curl -sf -m 3 "http://127.0.0.1:${port}${health_path}" >/dev/null 2>&1; then
@@ -138,6 +139,10 @@ vm_wait_ready() {
     if ! pgrep -f '[l]lama-server|[t]erminal.serve.server|[s]trata-bin/.*strata|/content/[s]trata |[v]llm serve|[c]olab_media_server' >/dev/null 2>&1; then
       echo "[colab] ERROR: server process exited unexpectedly. Last backend.log lines:" >&2
       tail -n 30 /content/backend.log >&2 || true
+      if [[ -s /content/strata-engine.log ]]; then
+        echo "[colab] Last strata-engine.log lines:" >&2
+        tail -n 25 /content/strata-engine.log >&2 || true
+      fi
       return 1
     fi
     sleep 2
@@ -158,11 +163,28 @@ vm_wait_ready() {
         }'
       fi
     fi
-    if [[ $(( i % 15 )) -eq 0 ]]; then
-      echo "[colab] backend.log: $(tail -n 1 /content/backend.log 2>/dev/null | cut -c1-110)"
+    if [[ $(( i % 6 )) -eq 0 ]]; then
+      if [[ -s /content/strata-engine.log ]]; then
+        elog=$(grep -v '^[[:space:]]*$' /content/strata-engine.log 2>/dev/null | tail -n 1 | cut -c1-120 || true)
+        if [[ -n "$elog" && "$elog" != "$last_elog" ]]; then
+          echo "[colab] engine: $elog"
+          last_elog="$elog"
+        fi
+      fi
+      if [[ -s /content/backend.log ]]; then
+        blog=$(grep -v '^[[:space:]]*$' /content/backend.log 2>/dev/null | tail -n 1 | cut -c1-120 || true)
+        if [[ -n "$blog" && "$blog" != "$last_blog" ]]; then
+          echo "[colab] backend.log: $blog"
+          last_blog="$blog"
+        fi
+      fi
     fi
   done
   echo "[colab] ERROR: server did not become ready within 10 minutes. Last backend.log lines:" >&2
   tail -n 30 /content/backend.log >&2 || true
+  if [[ -s /content/strata-engine.log ]]; then
+    echo "[colab] Last strata-engine.log lines:" >&2
+    tail -n 25 /content/strata-engine.log >&2 || true
+  fi
   return 1
 }

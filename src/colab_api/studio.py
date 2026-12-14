@@ -75,6 +75,8 @@ def _resolve_static_asset(asset_path: str) -> Path | None:
         return None
     if not candidate.is_relative_to(base) or not candidate.is_file():
         return None
+    if candidate.is_relative_to(base / "outputs"):
+        return None
     return candidate
 
 

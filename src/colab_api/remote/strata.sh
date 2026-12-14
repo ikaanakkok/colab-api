@@ -184,11 +184,26 @@ profile = {
     "aliases": ["qwen4-35b-a3b", "${SERVED_ALIAS}"],
     "host": "127.0.0.1",
     "port": int("${TUNNEL_PORT}"),
+    "log": "/content/strata-engine.log",
     "args": args,
 }
 with open("/content/strata-profile.json", "w") as fh:
     json.dump(profile, fh, indent=2)
 PY
+
+if [[ -f "${SPLIT1}" && "${SPLIT1}" != "${TRUNK}" ]]; then
+  "${STRATA_VENV}/bin/python" - <<PY || true
+import os
+try:
+    fd = os.open("${SPLIT1}", os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, getattr(os, "POSIX_FADV_DONTNEED", 4))
+    finally:
+        os.close(fd)
+except Exception:
+    pass
+PY
+fi
 
 vm_stop_backends "${TUNNEL_PORT}"
 cd "${STRATA_SRC}"

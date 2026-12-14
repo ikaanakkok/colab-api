@@ -152,7 +152,7 @@ class AppConfig:
     llama_cpp_cuda: str = "12.8"
     strata_prebuilt_tag: str = "v0.2.29"
     strata_prebuilt_asset: str = "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz"
-    strata_ple_io: str = "ram"
+    strata_ple_io: str = "mmap"
     strata_enable_draft: bool = True
     strata_enable_cvec: bool = False
     sdcpp_prebuilt_url: str = "https://github.com/ikaanakkok/colab-api/releases/download/sdcpp-cuda-latest/sd-cli-linux-cuda-x64.tar.gz"

@@ -49,6 +49,7 @@ from colab_api.media_harness import (
     MusicRequest,
     OutputStore,
     VideoRequest,
+    default_output_dir,
     parse_size_pair,
 )
 from colab_api.studio import run_studio
@@ -1783,7 +1784,7 @@ def _launch_studio(
 ) -> None:
     cfg = load_config()
     resolved_api = (api_url or f"http://127.0.0.1:{cfg.local_port}").rstrip("/")
-    resolved_out = (output_dir or (Path.cwd() / "outputs")).resolve()
+    resolved_out = (output_dir or default_output_dir()).resolve()
     if not check_port_free(port, host):
         console.print(f"[red]Error:[/red] Studio port {port} on {host} is already in use.")
         raise typer.Exit(1)
@@ -1812,7 +1813,7 @@ def studio_cmd(
     host: str = typer.Option("127.0.0.1", "--host", help="Local bind host for Media Studio UI."),
     port: int = typer.Option(8080, "--port", "-p", help="Local port for Media Studio UI."),
     api_url: str | None = typer.Option(None, "--api-url", help="Proxy base URL (defaults to http://127.0.0.1:<local_port>)."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Portable output folder (defaults to ./outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Output folder (defaults to colab_api/web/outputs)."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open Web Studio automatically in your browser."),
 ) -> None:
     """Launch the local Media Studio Web UI for Image, Music, and Video generation."""
@@ -1824,7 +1825,7 @@ def ui_cmd(
     host: str = typer.Option("127.0.0.1", "--host", help="Local bind host for Media Studio UI."),
     port: int = typer.Option(8080, "--port", "-p", help="Local port for Media Studio UI."),
     api_url: str | None = typer.Option(None, "--api-url", help="Proxy base URL (defaults to http://127.0.0.1:<local_port>)."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Portable output folder (defaults to ./outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Output folder (defaults to colab_api/web/outputs)."),
     open_browser: bool = typer.Option(True, "--open/--no-open", help="Open Web Studio automatically in your browser."),
 ) -> None:
     """Alias for `colab-api studio`."""
@@ -1840,8 +1841,8 @@ def gen_image_cmd(
     guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance/CFG scale (0 = server default)."),
     seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
     count: int = typer.Option(1, "--count", "-c", min=1, max=4, help="Number of images to generate (1-4)."),
-    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output PNG path (omit to save into ./outputs/)."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output PNG path (omit to save into web/outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Output folder when --out is omitted."),
 ) -> None:
     """Generate an image using the running Image server."""
     cfg = load_config()
@@ -1884,8 +1885,8 @@ def gen_music_cmd(
     steps: int = typer.Option(27, "--steps", help="Inference steps."),
     guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance scale (0 = server default)."),
     seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
-    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output WAV path (omit to save into ./outputs/)."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output WAV path (omit to save into web/outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Output folder when --out is omitted."),
 ) -> None:
     """Generate music using the running Music server."""
     cfg = load_config()
@@ -1926,8 +1927,8 @@ def gen_video_cmd(
     steps: int = typer.Option(30, "--steps"),
     guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance scale (0 = server default)."),
     seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
-    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output MP4 path (omit to save into ./outputs/)."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output MP4 path (omit to save into web/outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Output folder when --out is omitted."),
 ) -> None:
     """Generate a video via the async Video job API."""
     cfg = load_config()
@@ -1977,9 +1978,9 @@ def gen_video_cmd(
 def gen_list_cmd(
     kind: str = typer.Option("all", "--kind", "-k", help="Filter by kind: all, image, music, video."),
     limit: int = typer.Option(20, "--limit", "-n", help="Max items to show."),
-    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder (defaults to ./outputs)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Output folder (defaults to colab_api/web/outputs)."),
 ) -> None:
-    """List saved media outputs in `./outputs/manifest.json`."""
+    """List saved media outputs in `web/outputs/manifest.json`."""
     store = OutputStore(output_dir)
     items = store.list_items(kind=kind)[: max(1, limit)]
     if not items:
