@@ -7,16 +7,17 @@ ${HF_TOKEN:+export HF_TOKEN="${HF_TOKEN}"}
 __HELPERS__
 
 MEDIA_VENV="/content/media-venv"
-if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, sentencepiece, imageio, fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, sentencepiece, imageio, fastapi, uvicorn, hf_xet' >/dev/null 2>&1; then
   ts "Installing video runtime (diffusers + imageio-ffmpeg) into ${MEDIA_VENV}..."
   command -v uv >/dev/null 2>&1 || pip install -q uv
-  rm -rf "${MEDIA_VENV}"
-  uv venv -q --system-site-packages "${MEDIA_VENV}"
-  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf "imageio[ffmpeg]" ftfy fastapi uvicorn
+  [[ -x "${MEDIA_VENV}/bin/python" ]] || uv venv -q --system-site-packages "${MEDIA_VENV}"
+  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf "imageio[ffmpeg]" ftfy hf_xet fastapi uvicorn
   vm_unshadow_torch "${MEDIA_VENV}"
 fi
 
 export HF_HOME="/content/hf-cache"
+export HF_XET_HIGH_PERFORMANCE=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p "${HF_HOME}"
 
 cat > /content/colab_media_server.py <<'PY'
@@ -36,6 +37,10 @@ from pydantic import BaseModel
 MODEL_REPO = os.environ["MODEL_REPO"]
 OFFLOAD = os.environ.get("USE_CPU_OFFLOAD", "1") == "1"
 DTYPE = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16
+
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
 is_wan = "wan" in MODEL_REPO.lower()
 if is_wan:
@@ -73,6 +78,7 @@ class VideoReq(BaseModel):
     num_frames: int = 49
     fps: int = 16
     steps: int = 30
+    guidance_scale: float | None = None
     seed: int = -1
 
 
@@ -91,12 +97,12 @@ def _run_job(jid: str, req: VideoReq) -> None:
             "num_inference_steps": req.steps,
         }
         if "guidance_scale" in CALL_SIG.parameters:
-            kwargs["guidance_scale"] = 5.0
+            kwargs["guidance_scale"] = float(req.guidance_scale) if (req.guidance_scale is not None and req.guidance_scale > 0) else 5.0
         if req.negative_prompt and "negative_prompt" in CALL_SIG.parameters:
             kwargs["negative_prompt"] = req.negative_prompt
         if gen is not None and "generator" in CALL_SIG.parameters:
             kwargs["generator"] = gen
-        with lock:
+        with lock, torch.inference_mode():
             out = pipe(**kwargs)
         frames = out.frames[0]
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:

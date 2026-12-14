@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("colab-studio-color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>colab-api Media Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+        <path d="M8 14.5l3-3.5 2.5 2.5L16 10l3 4.5"></path>
+        <circle cx="9" cy="8.5" r="1.3"></circle>
+      </svg>
+      <div class="brand-copy">
+        <h1 class="brand-title">colab-api Studio</h1>
+      </div>
+    </div>
+
+    <div class="status-pill" id="statusPill" aria-live="polite">
+      <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+      <span class="status-model" id="statusModel">Checking proxy…</span>
+      <span class="status-meta" id="statusMeta"></span>
+    </div>
+
+    <div class="topbar-actions">
+      <span class="output-badge" id="outputDirBadge" title="Portable output directory">./outputs</span>
+      <button type="button" class="icon-btn theme-toggle" id="themeToggleBtn" aria-label="Toggle color scheme" title="Toggle color scheme">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+        <span class="theme-label" id="themeLabel">Theme</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="composer-pane" aria-label="Media Composer">
+      <div class="tablist" role="tablist" aria-label="Media modality">
+        <button type="button" class="tab-btn" role="tab" id="tab-image" aria-selected="true" aria-controls="panel-image" data-kind="image">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+            <circle cx="8.5" cy="9.5" r="1.5"></circle>
+            <path d="M21 16l-5-5-4.5 4.5L8.5 13 3 18"></path>
+          </svg>
+          <span>Image</span>
+          <span class="tab-live-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-music" aria-selected="false" aria-controls="panel-music" data-kind="music" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 18V5l12-2v13"></path>
+            <circle cx="6" cy="18" r="3"></circle>
+            <circle cx="18" cy="16" r="3"></circle>
+          </svg>
+          <span>Music</span>
+          <span class="tab-live-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-video" aria-selected="false" aria-controls="panel-video" data-kind="video" tabindex="-1">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="5" width="14" height="14" rx="2.5"></rect>
+            <path d="M16.5 10l5-3v10l-5-3z"></path>
+          </svg>
+          <span>Video</span>
+          <span class="tab-live-dot" hidden aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="connection-notice" id="connectionNotice" hidden>
+        <div class="notice-body">
+          <p class="notice-text" id="noticeText"></p>
+          <code class="notice-cmd" id="noticeCmd"></code>
+        </div>
+        <button type="button" class="ghost-btn small" id="copyNoticeCmdBtn">Copy</button>
+      </div>
+
+      <!-- IMAGE FORM -->
+      <form id="panel-image" class="composer-form" role="tabpanel" aria-labelledby="tab-image" data-kind="image">
+        <div class="field">
+          <div class="field-head">
+            <label for="imgPrompt">Prompt</label>
+            <span class="hint-kbd">⌘ / Ctrl + Enter</span>
+          </div>
+          <textarea id="imgPrompt" name="prompt" rows="4" required placeholder="Cinematic architectural courtyard at dusk, warm tungsten lanterns, wet slate tiles, 35mm lens"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="imgNeg">Negative prompt</label>
+          <input id="imgNeg" name="negative_prompt" type="text" placeholder="blurry, low contrast, distorted hands, watermark">
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <span>Dimensions</span>
+            <span class="mono-readout" id="imgSizeReadout">1024 × 1024</span>
+          </div>
+          <div class="chip-row" data-preset-group="image-size">
+            <button type="button" class="chip-btn active" data-w="1024" data-h="1024">1:1 · 1024</button>
+            <button type="button" class="chip-btn" data-w="1344" data-h="768">16:9 · 1344×768</button>
+            <button type="button" class="chip-btn" data-w="768" data-h="1344">9:16 · 768×1344</button>
+            <button type="button" class="chip-btn" data-w="1152" data-h="896">4:3 · 1152×896</button>
+            <button type="button" class="chip-btn" data-w="512" data-h="512">512×512</button>
+          </div>
+          <div class="grid-2">
+            <label class="compact-input">
+              <span>Width</span>
+              <input id="imgWidth" name="width" type="number" min="64" max="4096" step="16" value="1024">
+            </label>
+            <label class="compact-input">
+              <span>Height</span>
+              <input id="imgHeight" name="height" type="number" min="64" max="4096" step="16" value="1024">
+            </label>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <label class="compact-input">
+            <span>Steps (0 = default)</span>
+            <input id="imgSteps" name="steps" type="number" min="0" max="200" value="0">
+          </label>
+          <label class="compact-input">
+            <span>CFG / Guidance (0 = auto)</span>
+            <input id="imgGuidance" name="guidance_scale" type="number" min="0" max="30" step="0.5" value="0">
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="compact-input">
+            <span>Batch count (1–4)</span>
+            <input id="imgCount" name="n" type="number" min="1" max="4" value="1">
+          </label>
+          <div class="compact-input">
+            <label for="imgSeed">Seed (-1 = random)</label>
+            <div class="seed-row">
+              <input id="imgSeed" name="seed" type="number" min="-1" max="2147483647" value="-1">
+              <button type="button" class="ghost-btn small" data-random-seed="imgSeed" title="Pick random seed">Random</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="submit-row">
+          <button type="submit" class="primary-btn" id="imgSubmitBtn">Generate Image</button>
+        </div>
+      </form>
+
+      <!-- MUSIC FORM -->
+      <form id="panel-music" class="composer-form" role="tabpanel" aria-labelledby="tab-music" data-kind="music" hidden>
+        <div class="field">
+          <div class="field-head">
+            <label for="musPrompt">Style &amp; mood prompt</label>
+            <span class="hint-kbd">⌘ / Ctrl + Enter</span>
+          </div>
+          <textarea id="musPrompt" name="prompt" rows="3" required placeholder="warm analog synthwave, deep bassline, crisp snare, 108 bpm, night drive"></textarea>
+          <div class="chip-row" data-music-tags>
+            <button type="button" class="chip-btn" data-tag="lo-fi chillhop, dusty vinyl, Rhodes piano, 88 bpm">Lo-fi</button>
+            <button type="button" class="chip-btn" data-tag="cinematic orchestral strings, taiko drums, dramatic swell, 110 bpm">Orchestral</button>
+            <button type="button" class="chip-btn" data-tag="ambient acoustic guitar, soft felt piano, warm tape reverb">Ambient</button>
+            <button type="button" class="chip-btn" data-tag="melodic techno, punchy kick, arpeggiated synth, 126 bpm">Techno</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <label for="musLyrics">Lyrics</label>
+            <label class="check-inline">
+              <input id="musInstrumental" type="checkbox" checked>
+              <span>Instrumental</span>
+            </label>
+          </div>
+          <textarea id="musLyrics" name="lyrics" rows="4" disabled placeholder="[verse]&#10;City lights flicker through the rain&#10;[chorus]&#10;Hold the signal till the morning comes">[instrumental]</textarea>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <label for="musDuration">Duration</label>
+            <span class="mono-readout" id="musDurationVal">15s</span>
+          </div>
+          <input id="musDuration" name="duration" type="range" min="5" max="180" step="1" value="15">
+        </div>
+
+        <div class="grid-2">
+          <label class="compact-input">
+            <span>Steps</span>
+            <input id="musSteps" name="steps" type="number" min="1" max="200" value="27">
+          </label>
+          <label class="compact-input">
+            <span>Guidance (0 = auto)</span>
+            <input id="musGuidance" name="guidance_scale" type="number" min="0" max="40" step="0.5" value="0">
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="musSeed">Seed (-1 = random)</label>
+          <div class="seed-row">
+            <input id="musSeed" name="seed" type="number" min="-1" max="2147483647" value="-1">
+            <button type="button" class="ghost-btn small" data-random-seed="musSeed" title="Pick random seed">Random</button>
+          </div>
+        </div>
+
+        <div class="submit-row">
+          <button type="submit" class="primary-btn" id="musSubmitBtn">Generate Music</button>
+        </div>
+      </form>
+
+      <!-- VIDEO FORM -->
+      <form id="panel-video" class="composer-form" role="tabpanel" aria-labelledby="tab-video" data-kind="video" hidden>
+        <div class="field">
+          <div class="field-head">
+            <label for="vidPrompt">Prompt</label>
+            <span class="hint-kbd">⌘ / Ctrl + Enter</span>
+          </div>
+          <textarea id="vidPrompt" name="prompt" rows="4" required placeholder="Slow dolly shot across misty pine mountains at sunrise, golden volumetric light"></textarea>
+        </div>
+
+        <div class="field">
+          <label for="vidNeg">Negative prompt</label>
+          <input id="vidNeg" name="negative_prompt" type="text" placeholder="flickering, jitter, static frame, compression artifacts">
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <span>Resolution</span>
+            <span class="mono-readout" id="vidSizeReadout">832 × 480</span>
+          </div>
+          <div class="chip-row" data-preset-group="video-size">
+            <button type="button" class="chip-btn active" data-w="832" data-h="480">16:9 · 832×480</button>
+            <button type="button" class="chip-btn" data-w="480" data-h="832">9:16 · 480×832</button>
+            <button type="button" class="chip-btn" data-w="640" data-h="384">640×384</button>
+            <button type="button" class="chip-btn" data-w="1280" data-h="720">HD · 1280×720</button>
+          </div>
+          <div class="grid-2">
+            <label class="compact-input">
+              <span>Width</span>
+              <input id="vidWidth" name="width" type="number" min="64" max="2048" step="16" value="832">
+            </label>
+            <label class="compact-input">
+              <span>Height</span>
+              <input id="vidHeight" name="height" type="number" min="64" max="2048" step="16" value="480">
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <label for="vidFrames">Frames &amp; FPS</label>
+            <span class="mono-readout" id="vidClipReadout">49f @ 16 fps ≈ 3.1s</span>
+          </div>
+          <div class="grid-2">
+            <label class="compact-input">
+              <span>Frames (Wan 4k+1)</span>
+              <input id="vidFrames" name="num_frames" type="number" min="5" max="257" step="4" value="49">
+            </label>
+            <label class="compact-input">
+              <span>FPS</span>
+              <input id="vidFps" name="fps" type="number" min="1" max="60" value="16">
+            </label>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <label class="compact-input">
+            <span>Steps</span>
+            <input id="vidSteps" name="steps" type="number" min="1" max="150" value="30">
+          </label>
+          <label class="compact-input">
+            <span>Guidance (0 = auto)</span>
+            <input id="vidGuidance" name="guidance_scale" type="number" min="0" max="30" step="0.5" value="0">
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="vidSeed">Seed (-1 = random)</label>
+          <div class="seed-row">
+            <input id="vidSeed" name="seed" type="number" min="-1" max="2147483647" value="-1">
+            <button type="button" class="ghost-btn small" data-random-seed="vidSeed" title="Pick random seed">Random</button>
+          </div>
+        </div>
+
+        <div class="submit-row">
+          <button type="submit" class="primary-btn" id="vidSubmitBtn">Generate Video</button>
+        </div>
+      </form>
+
+      <section class="jobs-section" id="jobsSection" aria-label="Render queue" hidden>
+        <div class="section-head">
+          <h2>Render Queue</h2>
+          <span class="mono-readout" id="jobsCount">0</span>
+        </div>
+        <ul class="jobs-list" id="jobsList"></ul>
+      </section>
+    </section>
+
+    <section class="gallery-pane" aria-label="Stage and Output Gallery">
+      <div class="stage-box" id="stageBox" hidden>
+        <div class="stage-media" id="stageMedia"></div>
+        <div class="stage-info">
+          <div class="stage-meta-row" id="stageMetaRow"></div>
+          <p class="stage-prompt" id="stagePrompt"></p>
+          <div class="stage-lyrics" id="stageLyrics" hidden></div>
+          <div class="stage-actions">
+            <button type="button" class="primary-btn small" id="stageRemixBtn">Remix in Composer</button>
+            <button type="button" class="ghost-btn small" id="stageFavBtn">Favorite</button>
+            <a class="ghost-btn small" id="stageDownloadLink" download>Download</a>
+            <button type="button" class="ghost-btn small" id="stageCopyBtn">Copy Prompt</button>
+            <button type="button" class="ghost-btn small" id="stageInspectBtn">Inspect</button>
+            <button type="button" class="danger-btn small" id="stageDeleteBtn">Delete</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="gallery-toolbar">
+        <div class="filter-pills" role="group" aria-label="Filter outputs">
+          <button type="button" class="pill-btn active" data-filter="all">All</button>
+          <button type="button" class="pill-btn" data-filter="image">Image</button>
+          <button type="button" class="pill-btn" data-filter="music">Music</button>
+          <button type="button" class="pill-btn" data-filter="video">Video</button>
+          <button type="button" class="pill-btn" data-filter="favorites">Favorites</button>
+        </div>
+        <div class="search-sort">
+          <input id="gallerySearch" type="search" placeholder="Search prompts, models, lyrics, notes…" aria-label="Search outputs">
+          <select id="gallerySort" aria-label="Sort outputs">
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="empty-gallery" id="emptyGallery" hidden>
+        <p class="empty-title">No outputs yet</p>
+        <p class="empty-copy">Generated images, music tracks, and video clips saved in <code>./outputs/</code> will appear here. Start a media model via <code>colab-api start</code> and run your first prompt.</p>
+      </div>
+
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </section>
+  </main>
+
+  <dialog id="inspectorDialog" closedby="any" aria-labelledby="inspectorTitle">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <h2 id="inspectorTitle">Output Details</h2>
+        <button type="button" class="ghost-btn small" id="dialogCloseBtn">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="dialog-preview" id="dialogPreview"></div>
+        <div class="dialog-sidebar">
+          <div class="field">
+            <span class="field-label">Prompt</span>
+            <p class="dialog-prompt" id="dialogPrompt"></p>
+          </div>
+          <dl class="param-list" id="dialogParams"></dl>
+          <div class="field">
+            <label for="dialogNoteInput">Note</label>
+            <textarea id="dialogNoteInput" rows="3" placeholder="Add a production note or rating…"></textarea>
+            <div class="note-actions">
+              <button type="button" class="ghost-btn small" id="dialogSaveNoteBtn">Save Note</button>
+            </div>
+          </div>
+          <div class="dialog-footer-actions">
+            <button type="button" class="primary-btn small" id="dialogRemixBtn">Remix</button>
+            <button type="button" class="ghost-btn small" id="dialogFavBtn">Favorite</button>
+            <a class="ghost-btn small" id="dialogDownloadLink" download>Download</a>
+            <button type="button" class="danger-btn small" id="dialogDeleteBtn">Delete</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -7,20 +7,21 @@ ${HF_TOKEN:+export HF_TOKEN="${HF_TOKEN}"}
 __HELPERS__
 
 MEDIA_VENV="/content/media-venv"
-if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, accelerate, fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "${MEDIA_VENV}/bin/python" -c 'import diffusers, transformers, accelerate, fastapi, uvicorn, hf_xet' >/dev/null 2>&1; then
   ts "Installing diffusers + FastAPI into ${MEDIA_VENV} (reusing Colab CUDA torch)..."
   command -v uv >/dev/null 2>&1 || pip install -q uv
-  rm -rf "${MEDIA_VENV}"
-  uv venv -q --system-site-packages "${MEDIA_VENV}"
-  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf fastapi uvicorn
+  [[ -x "${MEDIA_VENV}/bin/python" ]] || uv venv -q --system-site-packages "${MEDIA_VENV}"
+  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors sentencepiece protobuf hf_xet fastapi uvicorn
   vm_unshadow_torch "${MEDIA_VENV}"
 fi
 
 export HF_HOME="/content/hf-cache"
+export HF_XET_HIGH_PERFORMANCE=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p "${HF_HOME}"
 
 cat > /content/colab_media_server.py <<'PY'
-import base64, io, os, threading
+import base64, inspect, io, os, threading
 import torch
 import uvicorn
 from diffusers import DiffusionPipeline
@@ -30,6 +31,10 @@ from pydantic import BaseModel
 MODEL_REPO = os.environ["MODEL_REPO"]
 OFFLOAD = os.environ.get("USE_CPU_OFFLOAD", "0") == "1"
 
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
 pipe = DiffusionPipeline.from_pretrained(MODEL_REPO, torch_dtype=torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8) else torch.float16)
 if OFFLOAD:
     pipe.enable_model_cpu_offload()
@@ -37,6 +42,7 @@ else:
     pipe.to("cuda")
 
 lock = threading.Lock()
+CALL_SIG = inspect.signature(pipe.__call__)
 app = FastAPI(title="colab-api Diffusers Image server")
 
 class ImageReq(BaseModel):
@@ -45,7 +51,8 @@ class ImageReq(BaseModel):
     negative_prompt: str | None = None
     size: str = "1024x1024"
     steps: int = 0
-    guidance_scale: float = 4.0
+    guidance_scale: float = 0.0
+    cfg_scale: float | None = None
     seed: int = -1
     n: int = 1
 
@@ -65,12 +72,23 @@ def generate(req: ImageReq):
         w, h = 1024, 1024
     gen = torch.Generator(device="cuda").manual_seed(req.seed) if req.seed >= 0 else None
     steps = req.steps if req.steps > 0 else 28
-    kwargs = {"prompt": req.prompt, "width": w, "height": h, "num_inference_steps": steps, "num_images_per_prompt": max(1, min(req.n, 4))}
-    if req.negative_prompt:
+    kwargs = {"prompt": req.prompt}
+    if "width" in CALL_SIG.parameters:
+        kwargs["width"] = w
+    if "height" in CALL_SIG.parameters:
+        kwargs["height"] = h
+    if "num_inference_steps" in CALL_SIG.parameters:
+        kwargs["num_inference_steps"] = steps
+    if "num_images_per_prompt" in CALL_SIG.parameters:
+        kwargs["num_images_per_prompt"] = max(1, min(req.n, 4))
+    eff_guidance = req.guidance_scale if req.guidance_scale > 0 else (req.cfg_scale or 0.0)
+    if eff_guidance > 0 and "guidance_scale" in CALL_SIG.parameters:
+        kwargs["guidance_scale"] = eff_guidance
+    if req.negative_prompt and "negative_prompt" in CALL_SIG.parameters:
         kwargs["negative_prompt"] = req.negative_prompt
-    if gen is not None:
+    if gen is not None and "generator" in CALL_SIG.parameters:
         kwargs["generator"] = gen
-    with lock:
+    with lock, torch.inference_mode():
         out = pipe(**kwargs)
     items = []
     for img in out.images:

@@ -10,8 +10,13 @@ SD_BIN_DIR="/content/sdcpp-bin"
 SD_REPO_DIR="/content/sdcpp-src"
 SD_VENV="/content/media-venv"
 
+sdcpp_runnable() {
+  local dir="$1"
+  [[ -x "${dir}/sd-cli" ]] && LD_LIBRARY_PATH="${dir}:${LD_LIBRARY_PATH:-}" "${dir}/sd-cli" --help >/dev/null 2>&1
+}
+
 ensure_sdcpp_bin() {
-  if [[ -x "${SD_BIN_DIR}/sd-cli" ]]; then
+  if sdcpp_runnable "${SD_BIN_DIR}"; then
     ts "Reusing stable-diffusion.cpp binary."
     return 0
   fi
@@ -20,10 +25,19 @@ ensure_sdcpp_bin() {
     rm -rf "${SD_BIN_DIR}.tmp"
     mkdir -p "${SD_BIN_DIR}.tmp"
     if curl -fsSL "${SDCPP_PREBUILT_URL}" | tar -xz -C "${SD_BIN_DIR}.tmp" && [[ -x "${SD_BIN_DIR}.tmp/sd-cli" ]]; then
-      rm -rf "${SD_BIN_DIR}"
-      mv "${SD_BIN_DIR}.tmp" "${SD_BIN_DIR}"
-      ts "Prebuilt CUDA sd-cli ready."
-      return 0
+      if ! sdcpp_runnable "${SD_BIN_DIR}.tmp" && ldd "${SD_BIN_DIR}.tmp/sd-cli" 2>/dev/null | grep -qE 'libcu(dart|blas|blasLt)\.so\.12.*not found'; then
+        ts "Fetching CUDA 12.8 runtime libraries for prebuilt sd-cli..."
+        local cudart_tag="${LLAMA_CPP_TAG:-b13171}"
+        local cudart_url="https://github.com/ggml-org/llama.cpp/releases/download/${cudart_tag}/cudart-llama-${cudart_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        curl -fsSL "${cudart_url}" | tar -xz -C "${SD_BIN_DIR}.tmp" --strip-components=1 || true
+        find "${SD_BIN_DIR}.tmp" -mindepth 2 -type f -name '*.so*' -exec cp -Pn {} "${SD_BIN_DIR}.tmp/" \; 2>/dev/null || true
+      fi
+      if sdcpp_runnable "${SD_BIN_DIR}.tmp"; then
+        rm -rf "${SD_BIN_DIR}"
+        mv "${SD_BIN_DIR}.tmp" "${SD_BIN_DIR}"
+        ts "Prebuilt CUDA sd-cli ready."
+        return 0
+      fi
     fi
     rm -rf "${SD_BIN_DIR}.tmp"
     ts "WARN: prebuilt sd-cli unavailable; falling back to source CUDA build."
@@ -49,8 +63,7 @@ ensure_media_venv() {
   fi
   ts "Installing FastAPI server deps into ${SD_VENV}..."
   command -v uv >/dev/null 2>&1 || pip install -q uv
-  rm -rf "${SD_VENV}"
-  uv venv -q --system-site-packages "${SD_VENV}"
+  [[ -x "${SD_VENV}/bin/python" ]] || uv venv -q --system-site-packages "${SD_VENV}"
   uv pip install -q --python "${SD_VENV}/bin/python" fastapi uvicorn
 }
 
@@ -123,6 +136,7 @@ class ImageGenReq(BaseModel):
     size: str = "1024x1024"
     steps: int = 0
     cfg_scale: float = 2.5
+    guidance_scale: float | None = None
     seed: int = -1
     n: int = 1
 
@@ -151,7 +165,8 @@ def generate(req: ImageGenReq):
         if is_qwen_turbo:
             cmd += ["--cfg-scale", "1.0", "--diffusion-fa", "--sigmas", "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"]
         else:
-            cmd += ["--cfg-scale", str(req.cfg_scale)]
+            eff_cfg = req.guidance_scale if (req.guidance_scale is not None and req.guidance_scale > 0) else req.cfg_scale
+            cmd += ["--cfg-scale", str(eff_cfg)]
         if req.negative_prompt:
             cmd += ["-n", req.negative_prompt]
         if req.seed >= 0:
@@ -177,6 +192,7 @@ PY
 
 vm_stop_backends "${TUNNEL_PORT}"
 ts "Starting stable-diffusion.cpp OpenAI Images API server on port ${TUNNEL_PORT}..."
+LD_LIBRARY_PATH="${SD_BIN_DIR}:${LD_LIBRARY_PATH:-}" \
 SD_CLI="${SD_BIN_DIR}/sd-cli" \
 DIFFUSION_MODEL="${DEST}/${FIRST_FILE}" \
 LLM_PATH="${LLM_PATH}" \

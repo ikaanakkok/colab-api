@@ -140,7 +140,15 @@ Pass `--configure-only` to `colab-api launch <agent>` to write the provider conf
 
 ---
 
-## Media Generation CLI & API
+## Media Generation CLI & Web Studio
+
+Launch the local Web Studio (`http://127.0.0.1:8080`) anytime to compose prompts, generate Image/Music/Video, and browse/remix `./outputs/`:
+
+```bash
+colab-api ui       # or: colab-api studio
+```
+
+> Studio displays the active model and watchdog status read-only; starting and stopping Colab sessions stays in the CLI (`colab-api start` / `colab-api stop`).
 
 ```bash
 # Image (OpenAI Images API: POST http://127.0.0.1:8000/v1/images/generations)
@@ -151,6 +159,9 @@ colab-api gen music "uplifting lo-fi synthwave, 100 bpm" --duration 20 -o track.
 
 # Video (Async job: POST /v1/videos/generations -> GET /v1/videos/{id})
 colab-api gen video "golden hour ocean waves" --frames 49 --fps 16 -o clip.mp4
+
+# Omit -o to save into ./outputs/ + ./outputs/manifest.json, then list saved outputs:
+colab-api gen list
 ```
 
 ---
@@ -163,7 +174,8 @@ colab-api gen video "golden hour ocean waves" --frames 49 --fps 16 -o clip.mp4
 | `colab-api start [MODEL_OR_URL]` | Start a model (`--gpu`, `--high-mem`, `--backend`, `--ctx`, `--kv`, `--launch`, `--keep-alive`, `--daemon`, `--yes`) |
 | `colab-api stop [--local-only] [--all]` | Stop proxy, SSH tunnel, and Colab session cleanly |
 | `colab-api launch <claude\|codex\|opencode\|pi>` | Configure & launch a coding agent (`--configure-only`) |
-| `colab-api gen <image\|music\|video> "<prompt>"` | Generate media from the active server |
+| `colab-api gen <image\|music\|video> "<prompt>"` | Generate media from the active server (`gen list` shows saved `./outputs/`) |
+| `colab-api ui` / `colab-api studio` | Launch local Web Studio UI (`http://127.0.0.1:8080`) |
 | `colab-api models list\|add\|remove\|inspect` | Manage saved models & inspect Hugging Face repos without downloading |
 | `colab-api login` / `auth colab\|hf\|status\|logout` | Manage Google Colab & Hugging Face auth (`0600` credentials) |
 | `colab-api status [--once]` | Live terminal dashboard (uptime, est. CU burn, TTFT, decode `tok/s`, API requests) |

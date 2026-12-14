@@ -121,6 +121,7 @@ class ImageReq(BaseModel):
     size: str = "1024x1024"
     steps: int = 0
     guidance_scale: float = 0.0
+    cfg_scale: float | None = None
     seed: int = -1
     n: int = 1
 
@@ -154,7 +155,8 @@ def _build_prompt_graph(info: dict, req: ImageReq, width: int, height: int, seed
         ckpt_choices = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
         ckpt_name = _match_choice(DIFFUSION_FILE, ckpt_choices)
         steps = req.steps if req.steps > 0 else 25
-        cfg = req.guidance_scale if req.guidance_scale > 0 else 5.0
+        req_cfg = req.guidance_scale if req.guidance_scale > 0 else (req.cfg_scale or 0.0)
+        cfg = req_cfg if req_cfg > 0 else 5.0
         return {
             "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
             "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": req.prompt}},
@@ -218,7 +220,8 @@ def _build_prompt_graph(info: dict, req: ImageReq, width: int, height: int, seed
             graph["4"] = {"class_type": latent_node, "inputs": {"width": w, "height": h, "batch_size": 1}}
             latent_ref = ["4", 0]
         steps = req.steps if req.steps > 0 else 6
-        cfg = req.guidance_scale if req.guidance_scale > 0 else 1.0
+        req_cfg = req.guidance_scale if req.guidance_scale > 0 else (req.cfg_scale or 0.0)
+        cfg = req_cfg if req_cfg > 0 else 1.0
         graph["7"] = {
             "class_type": "KSampler",
             "inputs": {
@@ -250,7 +253,8 @@ def _build_prompt_graph(info: dict, req: ImageReq, width: int, height: int, seed
 
     latent_node = "EmptySD3LatentImage" if "EmptySD3LatentImage" in info else "EmptyLatentImage"
     steps = req.steps if req.steps > 0 else (8 if "turbo" in DIFFUSION_FILE.lower() else 20)
-    cfg = req.guidance_scale if req.guidance_scale > 0 else (1.0 if "turbo" in DIFFUSION_FILE.lower() else 4.0)
+    req_cfg = req.guidance_scale if req.guidance_scale > 0 else (req.cfg_scale or 0.0)
+    cfg = req_cfg if req_cfg > 0 else (1.0 if "turbo" in DIFFUSION_FILE.lower() else 4.0)
     return {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
         "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": clip_type, "device": "default"}},

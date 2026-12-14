@@ -155,7 +155,7 @@ class AppConfig:
     strata_ple_io: str = "ram"
     strata_enable_draft: bool = True
     strata_enable_cvec: bool = False
-    sdcpp_prebuilt_url: str = ""
+    sdcpp_prebuilt_url: str = "https://github.com/ikaanakkok/colab-api/releases/download/sdcpp-cuda-latest/sd-cli-linux-cuda-x64.tar.gz"
     colab_request_timeout: int = 60
     tpu_model: str = "auto"
     onboarded: bool = False

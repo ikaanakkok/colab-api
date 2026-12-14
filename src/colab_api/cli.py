@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import asyncio
 import json
 import os
 import shutil
@@ -43,6 +43,15 @@ from colab_api.config import (
     set_hf_token,
 )
 from colab_api.lifecycle import check_port_free, is_pid_alive, read_state
+from colab_api.media_harness import (
+    ImageRequest,
+    MediaClient,
+    MusicRequest,
+    OutputStore,
+    VideoRequest,
+    parse_size_pair,
+)
+from colab_api.studio import run_studio
 from colab_api.models_store import (
     ModelEntry,
     all_models,
@@ -1765,76 +1774,228 @@ def test(
         print("\n")
 
 
+def _launch_studio(
+    host: str,
+    port: int,
+    api_url: str | None,
+    output_dir: Path | None,
+    open_browser: bool,
+) -> None:
+    cfg = load_config()
+    resolved_api = (api_url or f"http://127.0.0.1:{cfg.local_port}").rstrip("/")
+    resolved_out = (output_dir or (Path.cwd() / "outputs")).resolve()
+    if not check_port_free(port, host):
+        console.print(f"[red]Error:[/red] Studio port {port} on {host} is already in use.")
+        raise typer.Exit(1)
+    console.print(
+        Panel(
+            f"[bold green]Media Studio UI:[/bold green] http://{host}:{port}\n"
+            f"[bold]Proxy API:[/bold]       {resolved_api} [dim](read-only model status; start/stop models via CLI)[/dim]\n"
+            f"[bold]Output Folder:[/bold]   {resolved_out}\n"
+            "[dim]Press Ctrl+C to stop Studio UI (does not affect your Colab session).[/dim]",
+            title="colab-api studio",
+            border_style="cyan",
+        )
+    )
+    run_studio(
+        host=host,
+        port=port,
+        api_url=resolved_api,
+        output_dir=resolved_out,
+        api_key=cfg.api_key,
+        open_browser=open_browser,
+    )
+
+
+@app.command("studio")
+def studio_cmd(
+    host: str = typer.Option("127.0.0.1", "--host", help="Local bind host for Media Studio UI."),
+    port: int = typer.Option(8080, "--port", "-p", help="Local port for Media Studio UI."),
+    api_url: str | None = typer.Option(None, "--api-url", help="Proxy base URL (defaults to http://127.0.0.1:<local_port>)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Portable output folder (defaults to ./outputs)."),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="Open Web Studio automatically in your browser."),
+) -> None:
+    """Launch the local Media Studio Web UI for Image, Music, and Video generation."""
+    _launch_studio(host, port, api_url, output_dir, open_browser)
+
+
+@app.command("ui")
+def ui_cmd(
+    host: str = typer.Option("127.0.0.1", "--host", help="Local bind host for Media Studio UI."),
+    port: int = typer.Option(8080, "--port", "-p", help="Local port for Media Studio UI."),
+    api_url: str | None = typer.Option(None, "--api-url", help="Proxy base URL (defaults to http://127.0.0.1:<local_port>)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", "-o", help="Portable output folder (defaults to ./outputs)."),
+    open_browser: bool = typer.Option(True, "--open/--no-open", help="Open Web Studio automatically in your browser."),
+) -> None:
+    """Alias for `colab-api studio`."""
+    _launch_studio(host, port, api_url, output_dir, open_browser)
+
+
 @gen_app.command("image")
 def gen_image_cmd(
     prompt: str = typer.Argument(..., help="Image generation prompt."),
+    negative_prompt: str = typer.Option("", "--negative-prompt", "-n", help="Negative prompt."),
     size: str = typer.Option("1024x1024", "--size", help="WidthxHeight, e.g. 1024x1024."),
     steps: int = typer.Option(0, "--steps", help="Inference steps (0 = use model/server default)."),
-    out: Path = typer.Option(Path("output.png"), "--out", "-o", help="Output PNG path."),
+    guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance/CFG scale (0 = server default)."),
+    seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
+    count: int = typer.Option(1, "--count", "-c", min=1, max=4, help="Number of images to generate (1-4)."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output PNG path (omit to save into ./outputs/)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
 ) -> None:
     """Generate an image using the running Image server."""
     cfg = load_config()
-    url = f"http://127.0.0.1:{cfg.local_port}/v1/images/generations"
+    w, h = parse_size_pair(size)
+    req = ImageRequest(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=w,
+        height=h,
+        steps=steps,
+        guidance_scale=guidance,
+        seed=seed,
+        n=count,
+    )
+    client = MediaClient(f"http://127.0.0.1:{cfg.local_port}", api_key=cfg.api_key)
+    store = OutputStore(output_dir) if out is None else None
     step_txt = f"{steps} steps" if steps > 0 else "default steps"
-    console.print(f"[cyan]Generating image ({size}, {step_txt})...[/cyan]")
-    resp = httpx.post(url, json={"prompt": prompt, "size": size, "steps": steps}, timeout=600.0)
-    resp.raise_for_status()
-    b64 = resp.json()["data"][0]["b64_json"]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(base64.b64decode(b64))
-    console.print(f"[green]✓ Saved image to {out}[/green]")
+    console.print(f"[cyan]Generating image ({req.size}, {step_txt}, n={req.n})...[/cyan]")
+
+    async def _run():
+        status = await client.fetch_status()
+        return await client.generate_image(req, store=store, status=status, out_path=out)
+
+    try:
+        items, paths = asyncio.run(_run())
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1)
+
+    for idx, path in enumerate(paths):
+        id_suffix = f" [dim](id={items[idx].id})[/dim]" if idx < len(items) else ""
+        console.print(f"[green]✓ Saved image to {path}[/green]{id_suffix}")
 
 
 @gen_app.command("music")
 def gen_music_cmd(
     prompt: str = typer.Argument(..., help="Music description prompt."),
+    lyrics: str = typer.Option("[instrumental]", "--lyrics", help="Lyrics text or [instrumental]."),
     duration: float = typer.Option(15.0, "--duration", "-d", help="Duration in seconds."),
-    out: Path = typer.Option(Path("output.wav"), "--out", "-o", help="Output WAV path."),
+    steps: int = typer.Option(27, "--steps", help="Inference steps."),
+    guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance scale (0 = server default)."),
+    seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output WAV path (omit to save into ./outputs/)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
 ) -> None:
     """Generate music using the running Music server."""
     cfg = load_config()
-    url = f"http://127.0.0.1:{cfg.local_port}/v1/audio/generations"
-    console.print(f"[cyan]Generating {duration}s audio...[/cyan]")
-    resp = httpx.post(url, json={"prompt": prompt, "duration": duration}, timeout=300.0)
-    resp.raise_for_status()
-    b64 = resp.json()["b64_audio"]
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(base64.b64decode(b64))
-    console.print(f"[green]✓ Saved audio to {out}[/green]")
+    req = MusicRequest(
+        prompt=prompt,
+        lyrics=lyrics,
+        duration=duration,
+        steps=steps,
+        guidance_scale=guidance,
+        seed=seed,
+    )
+    client = MediaClient(f"http://127.0.0.1:{cfg.local_port}", api_key=cfg.api_key)
+    store = OutputStore(output_dir) if out is None else None
+    console.print(f"[cyan]Generating {req.duration}s audio...[/cyan]")
+
+    async def _run():
+        status = await client.fetch_status()
+        return await client.generate_music(req, store=store, status=status, out_path=out)
+
+    try:
+        item, path = asyncio.run(_run())
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1)
+
+    id_suffix = f" [dim](id={item.id})[/dim]" if item is not None else ""
+    console.print(f"[green]✓ Saved audio to {path}[/green]{id_suffix}")
 
 
 @gen_app.command("video")
 def gen_video_cmd(
     prompt: str = typer.Argument(..., help="Video generation prompt."),
+    negative_prompt: str = typer.Option("", "--negative-prompt", "-n", help="Negative prompt."),
     width: int = typer.Option(832, "--width"),
     height: int = typer.Option(480, "--height"),
     frames: int = typer.Option(49, "--frames"),
     fps: int = typer.Option(16, "--fps"),
     steps: int = typer.Option(30, "--steps"),
-    out: Path = typer.Option(Path("output.mp4"), "--out", "-o", help="Output MP4 path."),
+    guidance: float = typer.Option(0.0, "--guidance", "--cfg", help="Guidance scale (0 = server default)."),
+    seed: int = typer.Option(-1, "--seed", help="Random seed (-1 = random)."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Explicit output MP4 path (omit to save into ./outputs/)."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder when --out is omitted."),
 ) -> None:
     """Generate a video via the async Video job API."""
     cfg = load_config()
-    base = f"http://127.0.0.1:{cfg.local_port}"
-    console.print(f"[cyan]Submitting video job ({width}x{height}, {frames} frames)...[/cyan]")
-    job = httpx.post(
-        f"{base}/v1/videos/generations",
-        json={"prompt": prompt, "width": width, "height": height, "num_frames": frames, "fps": fps, "steps": steps},
-        timeout=60.0,
-    ).json()
-    jid = job["id"]
-    console.print(f"[dim]Job {jid} queued; waiting for render...[/dim]")
-    while True:
-        time.sleep(3.0)
-        res = httpx.get(f"{base}/v1/videos/{jid}", timeout=30.0).json()
-        if res["status"] == "completed":
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(base64.b64decode(res["b64_video"]))
-            console.print(f"[green]✓ Saved video to {out}[/green]")
-            return
-        if res["status"] == "failed":
-            console.print(f"[red]Video generation failed:[/red] {res.get('error')}")
-            raise typer.Exit(1)
+    req = VideoRequest(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        num_frames=frames,
+        fps=fps,
+        steps=steps,
+        guidance_scale=guidance,
+        seed=seed,
+    )
+    client = MediaClient(f"http://127.0.0.1:{cfg.local_port}", api_key=cfg.api_key)
+    store = OutputStore(output_dir) if out is None else None
+    console.print(f"[cyan]Submitting video job ({req.width}x{req.height}, {req.num_frames} frames)...[/cyan]")
+    last_state = {"val": ""}
+
+    def _on_progress(state_str: str, job_id: str) -> None:
+        if state_str != last_state["val"]:
+            last_state["val"] = state_str
+            console.print(f"[dim]Job {job_id}: {state_str}[/dim]")
+
+    async def _run():
+        status = await client.fetch_status()
+        return await client.generate_video(
+            req,
+            store=store,
+            status=status,
+            out_path=out,
+            poll_interval=3.0,
+            on_progress=_on_progress,
+        )
+
+    try:
+        item, path = asyncio.run(_run())
+    except Exception as exc:
+        console.print(f"[red]Video generation failed:[/red] {exc}")
+        raise typer.Exit(1)
+
+    id_suffix = f" [dim](id={item.id})[/dim]" if item is not None else ""
+    console.print(f"[green]✓ Saved video to {path}[/green]{id_suffix}")
+
+
+@gen_app.command("list")
+def gen_list_cmd(
+    kind: str = typer.Option("all", "--kind", "-k", help="Filter by kind: all, image, music, video."),
+    limit: int = typer.Option(20, "--limit", "-n", help="Max items to show."),
+    output_dir: Path | None = typer.Option(None, "--output-dir", help="Portable output folder (defaults to ./outputs)."),
+) -> None:
+    """List saved media outputs in `./outputs/manifest.json`."""
+    store = OutputStore(output_dir)
+    items = store.list_items(kind=kind)[: max(1, limit)]
+    if not items:
+        console.print(f"[dim]No saved outputs found in {store.root}[/dim]")
+        return
+    table = Table(title=f"Media Outputs ({store.root})", show_header=True, header_style="bold")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Kind", no_wrap=True)
+    table.add_column("File")
+    table.add_column("Model")
+    table.add_column("Prompt", overflow="fold")
+    for item in items:
+        fav = "★ " if item.favorite else ""
+        prompt_short = item.prompt if len(item.prompt) <= 48 else item.prompt[:45] + "..."
+        table.add_row(item.id, item.kind.upper(), item.file, item.model or "-", fav + prompt_short)
+    console.print(table)
 
 
 @config_app.command("show")
@@ -1899,3 +2060,7 @@ def doctor() -> None:
     for label, ok, detail in checks:
         table.add_row(label, "[green]OK[/green]" if ok else "[yellow]WARN[/yellow]", detail)
     console.print(table)
+
+
+if __name__ == "__main__":
+    app()

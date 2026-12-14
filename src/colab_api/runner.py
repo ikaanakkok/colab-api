@@ -253,6 +253,7 @@ def _build_remote_payload(
         common_env.update(
             {
                 "SDCPP_PREBUILT_URL": cfg.sdcpp_prebuilt_url,
+                "LLAMA_CPP_TAG": cfg.llama_cpp_tag,
                 "LLM_REPO": plan.llm_repo,
                 "LLM_REV": plan.llm_rev,
                 "LLM_FILE": plan.llm_file,
@@ -388,6 +389,7 @@ def _print_ready_panel(
             f"[bold green]READY in {elapsed:.1f}s![/bold green] ({plan.name} · Image · {backend})\n\n"
             f"[bold]OpenAI Images API:[/bold]  POST {base_url}/v1/images/generations\n"
             f"[bold]Quick CLI:[/bold]          [cyan]colab-api gen image \"a cinematic neon city\" -o out.png[/cyan]\n"
+            f"[bold]Web Studio:[/bold]         [cyan]colab-api ui[/cyan]\n"
             f"[bold]SDK / Tools:[/bold]        OpenAI SDK (`client.images.generate`), Open WebUI\n"
             f"[dim]Watchdog: {timeout_text} | Status: curl {base_url}/_watchdog[/dim]"
         )
@@ -396,6 +398,7 @@ def _print_ready_panel(
             f"[bold green]READY in {elapsed:.1f}s![/bold green] ({plan.name} · Music)\n\n"
             f"[bold]Audio API:[/bold]          POST {base_url}/v1/audio/generations\n"
             f"[bold]Quick CLI:[/bold]          [cyan]colab-api gen music \"lo-fi chill beats, 90 bpm\" -o track.wav[/cyan]\n"
+            f"[bold]Web Studio:[/bold]         [cyan]colab-api ui[/cyan]\n"
             f"[bold]Payload:[/bold]            {{\"prompt\": \"...\", \"duration\": 15}}\n"
             f"[dim]Watchdog: {timeout_text} | Status: curl {base_url}/_watchdog[/dim]"
         )
@@ -404,6 +407,7 @@ def _print_ready_panel(
             f"[bold green]READY in {elapsed:.1f}s![/bold green] ({plan.name} · Video)\n\n"
             f"[bold]Async Video API:[/bold]    POST {base_url}/v1/videos/generations  ->  GET {base_url}/v1/videos/{{id}}\n"
             f"[bold]Quick CLI:[/bold]          [cyan]colab-api gen video \"ocean waves at sunset\" -o clip.mp4[/cyan]\n"
+            f"[bold]Web Studio:[/bold]         [cyan]colab-api ui[/cyan]\n"
             f"[dim]Watchdog: {timeout_text} (paused automatically during active renders)[/dim]"
         )
     else:

@@ -14,12 +14,11 @@ fi
 
 vm_unshadow_torch "${MEDIA_VENV}"
 
-if ! "${MEDIA_VENV}/bin/python" -c 'import torch, torchaudio, transformers, diffusers, soundfile, fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "${MEDIA_VENV}/bin/python" -c 'import torch, torchaudio, transformers, diffusers, soundfile, fastapi, uvicorn, hf_xet' >/dev/null 2>&1; then
   ts "Installing audio/music runtime into ${MEDIA_VENV} (reusing Colab CUDA torch)..."
   command -v uv >/dev/null 2>&1 || pip install -q uv
-  rm -rf "${MEDIA_VENV}"
-  uv venv -q --system-site-packages "${MEDIA_VENV}"
-  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors soundfile scipy fastapi uvicorn
+  [[ -x "${MEDIA_VENV}/bin/python" ]] || uv venv -q --system-site-packages "${MEDIA_VENV}"
+  uv pip install -q --python "${MEDIA_VENV}/bin/python" diffusers transformers accelerate safetensors soundfile scipy hf_xet fastapi uvicorn
   vm_unshadow_torch "${MEDIA_VENV}"
 fi
 
@@ -31,6 +30,8 @@ if [[ "${IS_ACESTEP}" == "1" ]] && ! "${MEDIA_VENV}/bin/python" -c 'import torch
 fi
 
 export HF_HOME="/content/hf-cache"
+export HF_XET_HIGH_PERFORMANCE=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 mkdir -p "${HF_HOME}"
 
 cat > /content/colab_media_server.py <<'PY'
@@ -51,6 +52,10 @@ MODEL_REPO = os.environ["MODEL_REPO"]
 OFFLOAD = os.environ.get("USE_CPU_OFFLOAD", "0") == "1"
 USE_BF16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
 DTYPE = torch.bfloat16 if USE_BF16 else torch.float16
+
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
 mode = "transformers"
 pipe = None
@@ -99,6 +104,7 @@ class MusicReq(BaseModel):
     lyrics: str = "[instrumental]"
     duration: float = 15.0
     steps: int = 27
+    guidance_scale: float | None = None
     seed: int = -1
 
 
@@ -114,7 +120,7 @@ def models():
 
 @app.post("/v1/audio/generations")
 def generate(req: MusicReq):
-    with lock:
+    with lock, torch.inference_mode():
         if mode == "acestep":
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
                 out_wav = tf.name
@@ -129,7 +135,7 @@ def generate(req: MusicReq):
             if "infer_step" in call_sig.parameters:
                 kw["infer_step"] = int(req.steps or 27)
             if "guidance_scale" in call_sig.parameters:
-                kw["guidance_scale"] = 15.0
+                kw["guidance_scale"] = float(req.guidance_scale) if (req.guidance_scale is not None and req.guidance_scale > 0) else 15.0
             if "manual_seeds" in call_sig.parameters and req.seed >= 0:
                 kw["manual_seeds"] = str(req.seed)
             if "save_path" in call_sig.parameters:

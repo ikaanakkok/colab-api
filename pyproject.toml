@@ -51,4 +51,4 @@ Issues = "https://github.com/ikaanakkok/colab-api/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-colab_api = ["remote/*.sh"]
+colab_api = ["remote/*.sh", "web/*"]
