@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -166,6 +167,102 @@ def _kv_to_strata(kv: str) -> str:
     return "int8"
 
 
+_UNHEALTHY_RUNTIME_STATUSES = frozenset({0, 401, 404, 502, 503, 504})
+_MAX_UNHEALTHY_RUNTIME_RETRIES = 4
+_MAX_SSH_RECOVERY_ATTEMPTS = 4
+
+
+def _format_runtime_status(status: int | None) -> str:
+    if status == 0:
+        return "connection/timeout error"
+    if status:
+        return f"HTTP {status}"
+    return "HTTP 404"
+
+
+def _colab_cli_sessions_path() -> Path | None:
+    """Return colab-cli's sessions.json path, isolated from tests when COLAB_API_HOME is set."""
+    override = os.environ.get("COLAB_CLI_SESSIONS_PATH")
+    if override:
+        return Path(override)
+    if os.environ.get("COLAB_API_HOME"):
+        return None
+    return Path.home() / ".config" / "colab-cli" / "sessions.json"
+
+
+def _read_colab_cli_session(session: str) -> tuple[str, str] | None:
+    """Read (url, token) for *session* from colab-cli's local session store."""
+    path = _colab_cli_sessions_path()
+    if path is None or not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    entry = data.get(session)
+    if not isinstance(entry, dict):
+        return None
+    url = str(entry.get("url") or "").strip()
+    token = str(entry.get("token") or "").strip()
+    if not url or not token:
+        return None
+    return url, token
+
+
+def _probe_colab_runtime(session: str, *, timeout_s: float = 5.0) -> int | None:
+    """Probe the Colab runtime proxy (/api/kernels); return HTTP status, 0 on network/timeout error, or None if unavailable."""
+    info = _read_colab_cli_session(session)
+    if info is None:
+        return None
+    url, token = info
+    try:
+        resp = httpx.get(
+            f"{url.rstrip('/')}/api/kernels",
+            headers={
+                "X-Colab-Runtime-Proxy-Token": token,
+                "X-Colab-Client-Agent": "colab-cli",
+            },
+            timeout=timeout_s,
+        )
+        return resp.status_code
+    except httpx.HTTPError:
+        return 0
+
+
+def _wait_for_runtime_ready(
+    session: str,
+    *,
+    delays: tuple[float, ...] = (0.0, 2.0, 3.0, 4.0),
+) -> int | None:
+    """Poll runtime proxy readiness briefly after `colab new`; return final status code or None."""
+    last_status: int | None = None
+    for delay in delays:
+        if delay > 0:
+            time.sleep(delay)
+        status = _probe_colab_runtime(session)
+        if status is None:
+            return None
+        last_status = status
+        if status not in _UNHEALTHY_RUNTIME_STATUSES:
+            return status
+    return last_status
+
+
+def _ssh_failure_is_404(colab_bin: str, session: str) -> bool:
+    """Confirm whether `colab ssh` fails with HTTP 404 (/colab/ssh missing or proxy dead)."""
+    try:
+        probe = subprocess.run(
+            [colab_bin, "ssh", "-s", session, "--", "true"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return False
+    combined = f"{probe.stdout or ''}\n{probe.stderr or ''}".lower()
+    return "http 404" in combined or "/colab/ssh" in combined or "404 client error" in combined
+
+
 def _session_exists(sessions_output: str, session: str) -> bool:
     pat = re.compile(rf"(?:^|\[|\s){re.escape(session)}(?:\]|\s|$)")
     return any(pat.search(line) for line in sessions_output.splitlines())
@@ -174,11 +271,21 @@ def _session_exists(sessions_output: str, session: str) -> bool:
 def _ensure_colab_session(colab_bin: str, session: str, gpu: str, high_mem: bool, timeout_s: int, console: Console) -> None:
     env = os.environ.copy()
     env["COLAB_CLI_REQUEST_TIMEOUT"] = str(timeout_s)
+    env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
+    env.setdefault("COLAB_CLI_RETRY_BACKOFF", "3")
     res = subprocess.run([colab_bin, "sessions"], env=env, capture_output=True, text=True)
     existing = res.stdout or ""
     if _session_exists(existing, session):
-        console.print(f"[cyan]==>[/cyan] Reusing existing Colab session '[bold]{session}[/bold]'.")
-        return
+        existing_status = _probe_colab_runtime(session)
+        if existing_status is not None and existing_status in _UNHEALTHY_RUNTIME_STATUSES:
+            console.print(
+                f"[yellow]Existing Colab session '[bold]{session}[/bold]' is unreachable "
+                f"({_format_runtime_status(existing_status)}). Stopping it and creating a fresh session...[/yellow]"
+            )
+            _run_colab_stop_with_retry(colab_bin, ["-s", session], console)
+        else:
+            console.print(f"[cyan]==>[/cyan] Reusing existing Colab session '[bold]{session}[/bold]'.")
+            return
 
     gpu_u = gpu.upper()
     spec = GPU_INFO.get(gpu_u, GPU_INFO["L4"])
@@ -195,28 +302,56 @@ def _ensure_colab_session(colab_bin: str, session: str, gpu: str, high_mem: bool
         if eff_high_mem:
             cmd.append("--high-mem")
 
-    console.print(f"[cyan]==>[/cyan] Creating Colab session '[bold]{session}[/bold]' (ACCEL={gpu_u}, HIGH_MEM={eff_high_mem})...")
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
-    if out:
-        console.print(out, style="dim" if proc.returncode == 0 else "yellow")
-    if err:
-        console.print(err, style="dim" if proc.returncode == 0 else "yellow")
-    if proc.returncode != 0:
-        combined = "\n".join(p for p in (out, err) if p).strip()
-        retryable, status_code = _classify_colab_new_failure(combined)
-        msg = f"Failed to create Colab session '{session}' on {gpu_u}"
-        if status_code:
-            msg += f" (HTTP {status_code})"
-        msg += f" (exit {proc.returncode})."
+    for attempt in range(1, _MAX_UNHEALTHY_RUNTIME_RETRIES + 1):
+        console.print(f"[cyan]==>[/cyan] Creating Colab session '[bold]{session}[/bold]' (ACCEL={gpu_u}, HIGH_MEM={eff_high_mem})...")
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if out:
+            console.print(out, style="dim" if proc.returncode == 0 else "yellow")
+        if err:
+            console.print(err, style="dim" if proc.returncode == 0 else "yellow")
+        if proc.returncode != 0:
+            combined = "\n".join(p for p in (out, err) if p).strip()
+            retryable, status_code = _classify_colab_new_failure(combined)
+            msg = f"Failed to create Colab session '{session}' on {gpu_u}"
+            if status_code:
+                msg += f" (HTTP {status_code})"
+            msg += f" (exit {proc.returncode})."
+            raise ColabAllocationError(
+                msg,
+                gpu=gpu_u,
+                high_mem=eff_high_mem,
+                status_code=status_code,
+                retryable_switch=retryable,
+                raw_output=combined,
+            )
+
+        ready_status = _wait_for_runtime_ready(session)
+        if ready_status is None or ready_status not in _UNHEALTHY_RUNTIME_STATUSES:
+            return
+
+        status_label = _format_runtime_status(ready_status)
+        console.print(
+            f"[yellow]Colab assigned an unreachable runtime ({status_label}). "
+            f"Stopping '[bold]{session}[/bold]' to avoid a broken session...[/yellow]"
+        )
+        _run_colab_stop_with_retry(colab_bin, ["-s", session], console)
+        if attempt < _MAX_UNHEALTHY_RUNTIME_RETRIES:
+            console.print(
+                f"[cyan]==>[/cyan] Requesting a fresh Colab runtime "
+                f"(attempt {attempt + 1}/{_MAX_UNHEALTHY_RUNTIME_RETRIES})..."
+            )
+            time.sleep(1.0)
+            continue
+
         raise ColabAllocationError(
-            msg,
+            f"Colab assigned unreachable {gpu_u} runtime(s) ({status_label}) "
+            f"across {_MAX_UNHEALTHY_RUNTIME_RETRIES} attempts.",
             gpu=gpu_u,
             high_mem=eff_high_mem,
-            status_code=status_code,
-            retryable_switch=retryable,
-            raw_output=combined,
+            status_code=ready_status or None,
+            retryable_switch=True,
         )
 
 
@@ -297,8 +432,17 @@ def _build_remote_payload(
     if backend == "strata":
         em = extra_meta or {}
         cvec_enabled = bool(em.get("default_cvec", cfg.strata_enable_cvec))
-        # Use maximum-speed RAM mode unless the n-gram table physically exceeds system RAM
-        ple_io = "mmap" if (plan.ram_gib > 0 and plan.ngram_gib >= plan.ram_gib * 0.95) else cfg.strata_ple_io
+        # `--ple-io ram` synchronously mlocks the entire n-gram/PLE table (~100s on Colab disk)
+        # and disables Strata's expert-arena RAM fallback (`ple_ram_by_hand`).
+        # Only allow `ram` when system RAM fits n-gram + expert arena (weights) + 8 GiB headroom
+        # (matching Strata's ple_residency.hpp). Otherwise use `mmap` (instant start, page-cache backed).
+        raw_ple_io = (cfg.strata_ple_io or "mmap").strip().lower()
+        if raw_ple_io == "auto":
+            raw_ple_io = "mmap"
+        if raw_ple_io == "ram" and plan.ram_gib > 0 and (plan.ngram_gib + plan.weights_gib + 8.0) > plan.ram_gib:
+            ple_io = "mmap"
+        else:
+            ple_io = raw_ple_io
         common_env.update(
             {
                 "STRATA_REPO_URL": "https://github.com/Niko1221/Strata.git",
@@ -479,84 +623,112 @@ def start_server(
 
             try:
                 failed_accels: set[tuple[str, bool]] = set()
-                while True:
-                    backend = resolve_effective_backend(cfg, plan)
-                    state = RuntimeState(
-                        start_pid=os.getpid(),
-                        session=cfg.session,
-                        model_name=plan.name,
-                        served_alias=served_alias,
-                        category=plan.category,
-                        model_type=plan.model_type,
-                        backend=backend,
-                        gpu=plan.gpu,
-                        ctx_size=ctx_size,
-                        api_schema=api_schema,
-                        local_port=cfg.local_port,
-                        tunnel_port=cfg.tunnel_port,
-                        started_at=time.time(),
-                    )
-                    write_state(state)
-                    try:
-                        _ensure_colab_session(
-                            colab_bin,
-                            cfg.session,
-                            plan.gpu,
-                            plan.high_mem,
-                            cfg.colab_request_timeout,
-                            console,
+                for ssh_recovery in range(1, _MAX_SSH_RECOVERY_ATTEMPTS + 1):
+                    while True:
+                        backend = resolve_effective_backend(cfg, plan)
+                        state = RuntimeState(
+                            start_pid=os.getpid(),
+                            session=cfg.session,
+                            model_name=plan.name,
+                            served_alias=served_alias,
+                            category=plan.category,
+                            model_type=plan.model_type,
+                            backend=backend,
+                            gpu=plan.gpu,
+                            ctx_size=ctx_size,
+                            api_schema=api_schema,
+                            local_port=cfg.local_port,
+                            tunnel_port=cfg.tunnel_port,
+                            started_at=time.time(),
                         )
-                        break
-                    except ColabAllocationError as alloc_err:
-                        failed_accels.add((alloc_err.gpu, alloc_err.high_mem))
-                        if not alloc_err.retryable_switch or on_gpu_unavailable is None:
-                            raise
-                        updated = on_gpu_unavailable(alloc_err, set(failed_accels))
-                        if updated is None:
-                            console.print("[yellow]Startup cancelled.[/yellow]")
-                            _cleanup_children()
-                            return 1
-                        plan = updated.plan
-                        served_alias = updated.served_alias
-                        ctx_size = updated.ctx_size
-                        kv_cache = updated.kv_cache
-                        moe_offload = updated.moe_offload
-                        cfg.gpu = plan.gpu
-                        cfg.high_mem = plan.high_mem
-                        if updated.backend_override is not None:
-                            cfg.backend = updated.backend_override
-                        if updated.tpu_model is not None:
-                            cfg.tpu_model = updated.tpu_model
+                        write_state(state)
+                        try:
+                            _ensure_colab_session(
+                                colab_bin,
+                                cfg.session,
+                                plan.gpu,
+                                plan.high_mem,
+                                cfg.colab_request_timeout,
+                                console,
+                            )
+                            break
+                        except ColabAllocationError as alloc_err:
+                            failed_accels.add((alloc_err.gpu, alloc_err.high_mem))
+                            if not alloc_err.retryable_switch or on_gpu_unavailable is None:
+                                raise
+                            updated = on_gpu_unavailable(alloc_err, set(failed_accels))
+                            if updated is None:
+                                console.print("[yellow]Startup cancelled.[/yellow]")
+                                _cleanup_children()
+                                return 1
+                            plan = updated.plan
+                            served_alias = updated.served_alias
+                            ctx_size = updated.ctx_size
+                            kv_cache = updated.kv_cache
+                            moe_offload = updated.moe_offload
+                            cfg.gpu = plan.gpu
+                            cfg.high_mem = plan.high_mem
+                            if updated.backend_override is not None:
+                                cfg.backend = updated.backend_override
+                            if updated.tpu_model is not None:
+                                cfg.tpu_model = updated.tpu_model
 
-                script_name, remote_env = _build_remote_payload(
-                    cfg,
-                    plan,
-                    backend,
-                    served_alias,
-                    ctx_size,
-                    kv_cache,
-                    moe_offload,
-                    get_hf_token(),
-                    extra_meta=extra_meta,
-                )
-                remote_script = _load_remote_script(script_name, remote_env)
+                    script_name, remote_env = _build_remote_payload(
+                        cfg,
+                        plan,
+                        backend,
+                        served_alias,
+                        ctx_size,
+                        kv_cache,
+                        moe_offload,
+                        get_hf_token(),
+                        extra_meta=extra_meta,
+                    )
+                    remote_script = _load_remote_script(script_name, remote_env)
 
-                console.print(
-                    f"[cyan]==>[/cyan] Provisioning [bold]{backend}[/bold] on Colab [bold]{plan.gpu}[/bold]..."
-                )
-                ssh_proc = subprocess.run(
-                    [colab_bin, "ssh", "-s", cfg.session, "--", "bash", "-s"],
-                    input=remote_script,
-                    text=True,
-                )
-                if ssh_proc.returncode != 0:
-                    console.print("[yellow]Retrying SSH connection with --force...[/yellow]")
+                    console.print(
+                        f"[cyan]==>[/cyan] Provisioning [bold]{backend}[/bold] on Colab [bold]{plan.gpu}[/bold]..."
+                    )
                     ssh_proc = subprocess.run(
-                        [colab_bin, "ssh", "--force", "-s", cfg.session, "--", "bash", "-s"],
+                        [colab_bin, "ssh", "-s", cfg.session, "--", "bash", "-s"],
                         input=remote_script,
                         text=True,
                     )
-                if ssh_proc.returncode != 0:
+                    if ssh_proc.returncode == 0:
+                        break
+
+                    broken_status = _probe_colab_runtime(cfg.session)
+                    runtime_broken = broken_status is not None and broken_status in _UNHEALTHY_RUNTIME_STATUSES
+                    if not runtime_broken:
+                        console.print("[yellow]Retrying SSH connection with --force...[/yellow]")
+                        ssh_proc = subprocess.run(
+                            [colab_bin, "ssh", "--force", "-s", cfg.session, "--", "bash", "-s"],
+                            input=remote_script,
+                            text=True,
+                        )
+                        if ssh_proc.returncode == 0:
+                            break
+                        broken_status = _probe_colab_runtime(cfg.session)
+                        runtime_broken = (
+                            (broken_status is not None and broken_status in _UNHEALTHY_RUNTIME_STATUSES)
+                            or (ssh_proc.returncode == 255 and _ssh_failure_is_404(colab_bin, cfg.session))
+                        )
+
+                    if runtime_broken and ssh_recovery < _MAX_SSH_RECOVERY_ATTEMPTS:
+                        reason = _format_runtime_status(broken_status)
+                        console.print(
+                            f"[yellow]Colab runtime '[bold]{cfg.session}[/bold]' failed with {reason}. "
+                            f"Stopping it and requesting a fresh runtime...[/yellow]"
+                        )
+                        _run_colab_stop_with_retry(colab_bin, ["-s", cfg.session], console)
+                        time.sleep(1.0)
+                        continue
+
+                    if runtime_broken:
+                        console.print(
+                            f"[yellow]Cleaning up unreachable Colab session '[bold]{cfg.session}[/bold]'...[/yellow]"
+                        )
+                        _run_colab_stop_with_retry(colab_bin, ["-s", cfg.session], console)
                     console.print(f"[red]Error:[/red] Remote setup failed (exit {ssh_proc.returncode}).")
                     _cleanup_children()
                     return 1

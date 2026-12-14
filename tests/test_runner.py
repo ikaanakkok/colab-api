@@ -15,6 +15,7 @@ from colab_api.runner import (
     _build_remote_payload,
     _classify_colab_new_failure,
     _ensure_colab_session,
+    _load_remote_script,
     _session_exists,
     resolve_effective_backend,
     start_server,
@@ -30,7 +31,7 @@ def test_session_exists_matches_bracketed_colab_cli_output():
 
 def test_build_remote_payload_defaults():
     cfg = AppConfig()
-    assert cfg.strata_ple_io == "ram"
+    assert cfg.strata_ple_io == "mmap"
 
     plan_strata = ModelPlan(
         category="llm",
@@ -62,11 +63,49 @@ def test_build_remote_payload_defaults():
         extra_meta={"default_cvec": True},
     )
     assert script == "strata.sh"
-    assert env["STRATA_PLE_IO"] == "ram"
+    assert env["STRATA_PLE_IO"] == "mmap"
     assert env["EXPERT_CACHE_MB"] == "auto"
     assert env["STRATA_ENABLE_CVEC"] == "1"
 
-    # Only fall back to mmap if n-gram table physically exceeds system RAM (e.g. T4 normal 12.7 GiB RAM)
+    rendered = _load_remote_script(script, env)
+    assert "/content/strata-engine.log" in rendered
+    assert "POSIX_FADV_DONTNEED" in rendered
+
+    # Even if user config explicitly has `strata_ple_io = "ram"`, L4 (53 GiB RAM) cannot hold
+    # 38.1 GiB n-gram + 15.5 GiB expert arena + 8 GiB headroom (61.6 GiB > 53.0 GiB), so guard selects mmap.
+    cfg_ram = AppConfig(strata_ple_io="ram")
+    _, env_l4_ram = _build_remote_payload(cfg_ram, plan_strata, "strata", "qwen4", 262144, "q8_0", "auto", "")
+    assert env_l4_ram["STRATA_PLE_IO"] == "mmap"
+
+    # A100 (83 GiB RAM) fits 38.1 + 15.5 + 8.0 = 61.6 <= 83.0: explicit `ram` is preserved, default stays `mmap`.
+    plan_a100 = ModelPlan(
+        category="llm",
+        engine="strata",
+        repo=plan_strata.repo,
+        rev="main",
+        name=plan_strata.name,
+        slug=plan_strata.slug,
+        model_type="moe+ngram",
+        arch="qwen4exp",
+        files=plan_strata.files,
+        first_file=plan_strata.first_file,
+        weights_gib=15.5,
+        ngram_repo=plan_strata.ngram_repo,
+        ngram_file=plan_strata.ngram_file,
+        ngram_gib=38.1,
+        gpu="A100",
+        ram_gib=83.0,
+    )
+    _, env_a100_ram = _build_remote_payload(cfg_ram, plan_a100, "strata", "qwen4", 262144, "q8_0", "auto", "")
+    assert env_a100_ram["STRATA_PLE_IO"] == "ram"
+    _, env_a100_default = _build_remote_payload(cfg, plan_a100, "strata", "qwen4", 262144, "q8_0", "auto", "")
+    assert env_a100_default["STRATA_PLE_IO"] == "mmap"
+
+    # `auto` resolves to `mmap`
+    _, env_auto = _build_remote_payload(AppConfig(strata_ple_io="auto"), plan_a100, "strata", "qwen4", 262144, "q8_0", "auto", "")
+    assert env_auto["STRATA_PLE_IO"] == "mmap"
+
+    # T4 (12.7 GiB RAM) with `ram` config downgrades to mmap
     plan_small_ram = ModelPlan(
         category="llm",
         engine="strata",
@@ -85,7 +124,7 @@ def test_build_remote_payload_defaults():
         gpu="T4",
         ram_gib=12.7,
     )
-    _, env_t4 = _build_remote_payload(cfg, plan_small_ram, "strata", "qwen4", 32768, "q8_0", "auto", "")
+    _, env_t4 = _build_remote_payload(cfg_ram, plan_small_ram, "strata", "qwen4", 32768, "q8_0", "auto", "")
     assert env_t4["STRATA_PLE_IO"] == "mmap"
 
     plan_sd = ModelPlan(
@@ -562,3 +601,152 @@ def test_build_remote_payload_comfyui():
     assert env["TEXT_ENCODER_FILE"] == "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
     assert env["VAE_FILE"] == "vae/minimax_h3_image_vae_fp16.safetensors"
     assert env["COMFY_ARCH"] == "minimax_h3"
+
+
+def test_ensure_session_replaces_unreachable_existing_and_404_new_runtimes(tmp_path, monkeypatch):
+    import json
+
+    sessions_file = tmp_path / "colab_sessions.json"
+    sessions_file.write_text(
+        json.dumps({"model-api": {"url": "https://dead-node.r.colab.dev", "token": "tok"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COLAB_CLI_SESSIONS_PATH", str(sessions_file))
+
+    console = Console(record=True)
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(list(cmd))
+        if cmd[1] == "sessions":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="[model-api] gpu-l4-s-dead | Hardware: L4 | Shape: Standard | Variant: GPU\n", stderr=""
+            )
+        if cmd[1] in {"stop", "new"}:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    # Probe 1: existing session -> 404
+    # Probe 2..5: first `colab new` runtime -> timeout then 404 across remaining readiness polls
+    # Probe 6..7: second `colab new` runtime -> timeout once, then 200 (healthy)
+    import httpx
+
+    probe_responses = [
+        MagicMock(status_code=404),
+        httpx.ReadTimeout("timeout"),
+        MagicMock(status_code=404),
+        MagicMock(status_code=404),
+        MagicMock(status_code=404),
+        httpx.ReadTimeout("timeout"),
+        MagicMock(status_code=200),
+    ]
+
+    with patch("colab_api.runner.subprocess.run", side_effect=fake_run), patch(
+        "colab_api.runner.httpx.get", side_effect=probe_responses
+    ), patch("colab_api.runner.time.sleep"):
+        _ensure_colab_session("/usr/bin/colab", "model-api", "L4", False, 60, console)
+
+    assert [c[1] for c in cmds] == ["sessions", "stop", "new", "stop", "new"]
+
+
+def test_ensure_session_raises_allocation_error_after_repeated_404_runtimes(tmp_path, monkeypatch):
+    import json
+
+    sessions_file = tmp_path / "colab_sessions.json"
+    sessions_file.write_text(
+        json.dumps({"model-api": {"url": "https://dead-node.r.colab.dev", "token": "tok"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COLAB_CLI_SESSIONS_PATH", str(sessions_file))
+
+    console = Console(record=True)
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        cmds.append(list(cmd))
+        if cmd[1] == "sessions":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("colab_api.runner.subprocess.run", side_effect=fake_run), patch(
+        "colab_api.runner.httpx.get", return_value=MagicMock(status_code=404)
+    ), patch("colab_api.runner.time.sleep"):
+        try:
+            _ensure_colab_session("/usr/bin/colab", "model-api", "L4", False, 60, console)
+            assert False, "Expected ColabAllocationError"
+        except ColabAllocationError as exc:
+            assert exc.gpu == "L4"
+            assert exc.status_code == 404
+            assert exc.retryable_switch is True
+
+    # 1 sessions + 4 (new + stop) pairs
+    assert [c[1] for c in cmds] == ["sessions", "new", "stop", "new", "stop", "new", "stop", "new", "stop"]
+
+
+def test_start_server_recovers_when_ssh_hits_404_runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv("COLAB_API_HOME", str(tmp_path))
+    cfg = AppConfig(local_port=18921, tunnel_port=18922, gpu="L4")
+    console = Console(record=True)
+    plan = ModelPlan(
+        category="llm",
+        engine="strata",
+        repo="org/qwen4",
+        rev="main",
+        name="Qwen4",
+        slug="org__qwen4",
+        model_type="moe+ngram",
+        arch="qwen4exp",
+        files=["m.gguf"],
+        first_file="m.gguf",
+        weights_gib=15.5,
+        gpu="L4",
+    )
+
+    mock_tunnel = MagicMock()
+    mock_tunnel.pid = 777991
+    mock_tunnel.poll.return_value = None
+    mock_proxy = MagicMock()
+    mock_proxy.pid = 777992
+    mock_proxy.poll.return_value = None
+
+    cmds: list[list[str]] = []
+    ssh_call_count = 0
+
+    def fake_run(cmd, **kwargs):
+        nonlocal ssh_call_count
+        cmds.append(list(cmd))
+        if cmd[1] == "ssh":
+            ssh_call_count += 1
+            # First call fails with 255, second (after stop + re-allocate) succeeds.
+            rc = 255 if ssh_call_count == 1 else 0
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("colab_api.runner.colab_cli_path", return_value="/usr/bin/colab"), patch(
+        "colab_api.runner._ensure_colab_session"
+    ) as mock_ensure, patch(
+        "colab_api.runner._probe_colab_runtime", return_value=404
+    ), patch(
+        "colab_api.runner.subprocess.run", side_effect=fake_run
+    ), patch(
+        "colab_api.runner.subprocess.Popen", side_effect=[mock_tunnel, mock_proxy]
+    ), patch(
+        "colab_api.runner.httpx.get", return_value=MagicMock(status_code=200)
+    ), patch("colab_api.runner.time.sleep"):
+        rc = start_server(
+            cfg,
+            plan,
+            served_alias="qwen4",
+            ctx_size=32768,
+            kv_cache="k8v4",
+            api_schema="openai-chat",
+            daemon=True,
+            console=console,
+        )
+
+    assert rc == 0
+    assert mock_ensure.call_count == 2
+    # Must stop broken session instead of running useless `--force`, then re-run `ssh`.
+    assert [c[1] for c in cmds] == ["ssh", "stop", "ssh"]
+    assert "--force" not in cmds[0]
+    assert "--force" not in cmds[2]
