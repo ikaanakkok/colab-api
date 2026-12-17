@@ -120,6 +120,13 @@ def logs_dir() -> Path:
     return get_state_dir() / "logs"
 
 
+DEFAULT_STRATA_TAG = "v0.2.33"
+DEFAULT_STRATA_ASSET = "strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz"
+_LEGACY_STRATA_DEFAULTS: frozenset[tuple[str, str]] = frozenset({
+    ("v0.2.29", "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz"),
+})
+
+
 @dataclass
 class AppConfig:
     session: str = "model-api"
@@ -135,7 +142,7 @@ class AppConfig:
     ngl: int = 99
     batch_size: int = 2048
     ubatch_size: int = 512
-    parallel_slots: int = 1
+    parallel_slots: int = 4
     cache_reuse: int = 256
     flash_attn: str = "auto"
     draft_model_url: str = ""
@@ -150,11 +157,13 @@ class AppConfig:
     drive_model_dir: str = "/content/drive/MyDrive/colab-models"
     llama_cpp_tag: str = "b13171"
     llama_cpp_cuda: str = "12.8"
-    strata_prebuilt_tag: str = "v0.2.29"
-    strata_prebuilt_asset: str = "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz"
+    strata_prebuilt_tag: str = DEFAULT_STRATA_TAG
+    strata_prebuilt_asset: str = DEFAULT_STRATA_ASSET
     strata_ple_io: str = "mmap"
     strata_enable_draft: bool = True
     strata_enable_cvec: bool = False
+    strata_kv_grow: bool = True
+    strata_conv_cache_slots: int = 8
     sdcpp_prebuilt_url: str = "https://github.com/ikaanakkok/colab-api/releases/download/sdcpp-cuda-latest/sd-cli-linux-cuda-x64.tar.gz"
     colab_request_timeout: int = 60
     tpu_model: str = "auto"
@@ -206,6 +215,9 @@ def load_config() -> AppConfig:
                 setattr(cfg, key, _coerce_field(ftype, val))
             except (ValueError, TypeError):
                 pass
+    if (cfg.strata_prebuilt_tag, cfg.strata_prebuilt_asset) in _LEGACY_STRATA_DEFAULTS:
+        cfg.strata_prebuilt_tag = DEFAULT_STRATA_TAG
+        cfg.strata_prebuilt_asset = DEFAULT_STRATA_ASSET
     return cfg
 
 

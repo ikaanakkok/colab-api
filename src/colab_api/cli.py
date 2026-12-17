@@ -424,6 +424,7 @@ def _resolve_addon_selection(available: list[RepoAddon], raw: str) -> list[RepoA
         "profile": "expert_profile",
         "expert-profile": "expert_profile",
         "expert_profile": "expert_profile",
+        "uncensored": "cvec",
     }
     picked: list[RepoAddon] = []
     for tok in re.split(r"[\s,]+", raw.strip()):
@@ -632,6 +633,8 @@ def _print_runtime_plan_panel(
             f"[bold]Strata:[/bold]      KV={remote_env['STRATA_KV']} | CTX={remote_env['CTX_SIZE']} | "
             f"PLE_IO={remote_env['STRATA_PLE_IO']} | EXPERT_CACHE={remote_env['EXPERT_CACHE_MB']} | "
             f"VRAM_RESERVE={remote_env['VRAM_RESERVE_MIB']} MiB | "
+            f"SLOTS={remote_env.get('PARALLEL_SLOTS', '1')} | KV_GROW={remote_env.get('STRATA_KV_GROW', '1')} | "
+            f"CONV_CACHE={remote_env.get('STRATA_CONV_CACHE_SLOTS', '8')} | "
             f"CVEC={remote_env['STRATA_ENABLE_CVEC']} | DRAFT={remote_env['STRATA_ENABLE_DRAFT']}"
         )
     elif backend == "llama":
@@ -693,6 +696,31 @@ def _print_reconfig_summary(
     )
 
 
+def _build_retry_launch_update(
+    *,
+    current_plan: ModelPlan,
+    cur_alias: str,
+    cur_ctx: int,
+    cur_kv: str,
+    moe_offload: str,
+    failed_lbl: str,
+    keep_retrying: bool,
+) -> LaunchUpdate:
+    if keep_retrying:
+        console.print(
+            f"[cyan]==>[/cyan] Will keep searching for [bold]{failed_lbl}[/bold] until available "
+            "(press Ctrl+C to cancel)..."
+        )
+    return LaunchUpdate(
+        plan=current_plan,
+        served_alias=cur_alias,
+        ctx_size=cur_ctx,
+        kv_cache=cur_kv,
+        moe_offload=moe_offload,
+        keep_retrying=keep_retrying,
+    )
+
+
 def _prompt_fallback_gpu_and_reconfigure(
     alloc_err: ColabAllocationError,
     failed_accels: set[tuple[str, bool]],
@@ -723,12 +751,23 @@ def _prompt_fallback_gpu_and_reconfigure(
                 f"[bold yellow]Accelerator Unavailable ({status_badge})[/bold yellow]\n\n"
                 f"Colab could not allocate [bold]{failed_lbl}[/bold] for session '[bold]{cfg.session}[/bold]'.\n"
                 "You can switch to another GPU/TPU now — backend (Strata / llama.cpp / vLLM-TPU) "
-                "and parameters (KV cache, context, offload, Strata flags) will be recalculated automatically.",
+                "and parameters (KV cache, context, offload, Strata flags) will be recalculated automatically.\n"
+                f"Or answer [bold]No[/bold] to keep searching for [bold]{failed_lbl}[/bold] until it becomes available.",
                 title="Colab Allocation Failed",
                 border_style="yellow",
             )
         )
         if not typer.confirm("Switch to another GPU/TPU and reconfigure settings?", default=True):
+            if typer.confirm(f"Keep searching for {failed_lbl} until available?", default=True):
+                return _build_retry_launch_update(
+                    current_plan=current_plan,
+                    cur_alias=cur_alias,
+                    cur_ctx=cur_ctx,
+                    cur_kv=cur_kv,
+                    moe_offload=cfg.moe_offload,
+                    failed_lbl=failed_lbl,
+                    keep_retrying=True,
+                )
             return None
 
         while True:
@@ -761,13 +800,25 @@ def _prompt_fallback_gpu_and_reconfigure(
 
             if not candidates:
                 console.print("[yellow]All fallback accelerators have been tried.[/yellow]")
-                if typer.confirm(f"Retry {failed_lbl}?", default=False):
-                    return LaunchUpdate(
-                        plan=current_plan,
-                        served_alias=cur_alias,
-                        ctx_size=cur_ctx,
-                        kv_cache=cur_kv,
+                if typer.confirm(f"Keep searching for {failed_lbl} until available?", default=True):
+                    return _build_retry_launch_update(
+                        current_plan=current_plan,
+                        cur_alias=cur_alias,
+                        cur_ctx=cur_ctx,
+                        cur_kv=cur_kv,
                         moe_offload=cfg.moe_offload,
+                        failed_lbl=failed_lbl,
+                        keep_retrying=True,
+                    )
+                if typer.confirm(f"Retry {failed_lbl} once?", default=False):
+                    return _build_retry_launch_update(
+                        current_plan=current_plan,
+                        cur_alias=cur_alias,
+                        cur_ctx=cur_ctx,
+                        cur_kv=cur_kv,
+                        moe_offload=cfg.moe_offload,
+                        failed_lbl=failed_lbl,
+                        keep_retrying=False,
                     )
                 return None
 
@@ -784,19 +835,31 @@ def _prompt_fallback_gpu_and_reconfigure(
                 star = " [bold cyan]★[/bold cyan]" if idx == default_idx else ""
                 table.add_row(str(idx), f"{desc}{star}", vram_s, pred_b, fit_note)
             console.print(table)
-            console.print(f"  0) Cancel   |   r) Retry {failed_lbl}")
+            console.print(f"  0) Cancel   |   r) Retry {failed_lbl}   |   s) Keep searching {failed_lbl}")
 
-            raw_pick = typer.prompt(f"Select accelerator [1-{len(candidates)}, 0, r]", default=str(default_idx)).strip()
+            raw_pick = typer.prompt(f"Select accelerator [1-{len(candidates)}, 0, r, s]", default=str(default_idx)).strip()
             low_pick = raw_pick.lower()
             if low_pick in {"0", "cancel", "q", "quit"}:
                 return None
             if low_pick in {"r", "retry"}:
-                return LaunchUpdate(
-                    plan=current_plan,
-                    served_alias=cur_alias,
-                    ctx_size=cur_ctx,
-                    kv_cache=cur_kv,
+                return _build_retry_launch_update(
+                    current_plan=current_plan,
+                    cur_alias=cur_alias,
+                    cur_ctx=cur_ctx,
+                    cur_kv=cur_kv,
                     moe_offload=cfg.moe_offload,
+                    failed_lbl=failed_lbl,
+                    keep_retrying=False,
+                )
+            if low_pick in {"s", "search", "wait", "w"}:
+                return _build_retry_launch_update(
+                    current_plan=current_plan,
+                    cur_alias=cur_alias,
+                    cur_ctx=cur_ctx,
+                    cur_kv=cur_kv,
+                    moe_offload=cfg.moe_offload,
+                    failed_lbl=failed_lbl,
+                    keep_retrying=True,
                 )
 
             cand_pairs = [(c[0], c[1]) for c in candidates]
@@ -1170,6 +1233,7 @@ def _run_start_flow(
     kv: str | None = None,
     schema: str | None = None,
     moe_offload: str | None = None,
+    parallel: int | None = None,
     timeout: int | None = None,
     port: int | None = None,
     alias: str | None = None,
@@ -1196,6 +1260,11 @@ def _run_start_flow(
         cfg.local_port = port
     if moe_offload:
         cfg.moe_offload = moe_offload
+    if parallel is not None:
+        if parallel < 1:
+            console.print("[red]--parallel must be at least 1.[/red]")
+            raise typer.Exit(1)
+        cfg.parallel_slots = parallel
 
     if cfg.gpu not in GPU_INFO:
         console.print(f"[red]Unknown GPU '{cfg.gpu}'. Valid: {', '.join(GPU_INFO)}[/red]")
@@ -1440,6 +1509,37 @@ def _run_start_flow(
                 if selected_addons:
                     plan = apply_selected_addons(plan, selected_addons, ctx_size=eff_ctx, kv_cache=eff_kv)
 
+            if parallel is None:
+                eff_be = resolve_effective_backend(cfg, plan)
+                cur_par = max(1, int(cfg.parallel_slots or 1))
+                par_default_n = cur_par if cur_par > 1 else 4
+                console.print("\n[bold]Enable parallel chat slots?[/bold]")
+                if eff_be == "strata":
+                    console.print("  1) Solo — 1 slot + DFlash2 [dim](max tok/s per chat, e.g. ~90+ tok/s on L4)[/dim]")
+                    console.print(
+                        f"  2) Parallel — {par_default_n} elastic slots [dim](concurrent chats, 0 idle VRAM, DFlash2 off)[/dim]"
+                    )
+                    console.print("  3) Custom slot count [dim](2–8)[/dim]")
+                else:
+                    console.print("  1) Solo — 1 slot [dim](full context per request)[/dim]")
+                    console.print(f"  2) Parallel — {par_default_n} concurrent slots")
+                    console.print("  3) Custom slot count")
+                default_par_choice = "2" if cur_par > 1 else "1"
+                par_pick = typer.prompt("Choice", default=default_par_choice).strip().lower()
+                if par_pick in {"1", "no", "n", "solo", "off"}:
+                    cfg.parallel_slots = 1
+                elif par_pick in {"2", "yes", "y", "on"}:
+                    cfg.parallel_slots = par_default_n
+                elif par_pick == "3":
+                    chosen_slots = _prompt_int(
+                        "Number of parallel slots (2-8 for Strata)" if eff_be == "strata" else "Number of parallel slots",
+                        par_default_n,
+                    )
+                    cfg.parallel_slots = max(1, min(8, chosen_slots)) if eff_be == "strata" else max(1, chosen_slots)
+                elif par_pick.isdigit() and int(par_pick) >= 1:
+                    val = int(par_pick)
+                    cfg.parallel_slots = min(8, val) if eff_be == "strata" else val
+
         if eff_launch is None:
             console.print("\n[bold]Launch a coding agent automatically once ready?[/bold]")
             console.print("  1) Claude Code  [dim](auto-configures Anthropic /v1/messages)[/dim]")
@@ -1620,6 +1720,7 @@ def start(
     kv: str | None = typer.Option(None, "--kv", help="KV cache quantization: q8_0, k8v4, q4_0, f16."),
     schema: str | None = typer.Option(None, "--schema", help="Primary API schema: openai-chat, anthropic, openai-responses."),
     moe_offload: str | None = typer.Option(None, "--moe-offload", help="MoE expert offload: auto, none, cpu, or layer count."),
+    parallel: int | None = typer.Option(None, "--parallel", help="Concurrent chat slots (default: 4 elastic parallel slots; 1 = solo + DFlash2, max 8 on Strata)."),
     timeout: int | None = typer.Option(None, "--timeout", help="Idle auto-shutdown timeout in seconds (0 = disable)."),
     port: int | None = typer.Option(None, "--port", "-p", help="Local proxy port."),
     alias: str | None = typer.Option(None, "--alias", help="Served API model ID override."),
@@ -1647,6 +1748,7 @@ def start(
         kv=kv,
         schema=schema,
         moe_offload=moe_offload,
+        parallel=parallel,
         timeout=timeout,
         port=port,
         alias=alias,
